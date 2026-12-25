@@ -10,6 +10,7 @@ const move = require('./move')
 const act = require('./act')
 const mem = require('./memory')
 const { log } = require('./log')
+const hand = require('./hand')
 
 const gather = () => require('./gather')
 const smelt = () => require('./smelt')
@@ -74,7 +75,9 @@ const GATHER = {
   cocoa_beans: { blocks: /^cocoa$/, block: 'cocoa', tool: 'axe', tier: 0, plant: true, force: true, filter: (bot, b) => { try { return Number(b.getProperties().age) >= 2 } catch { return false } } },
   // warm shallows only: a pickle within a step of the surface (never a dive for decoration)
   sea_pickle: { blocks: /^sea_pickle$/, tool: null, tier: 0, plant: true, force: true, filter: (bot, b) => { const up = bot.blockAt(b.position.offset(0, 2, 0)); return !!up && !/water/.test(up.name) } },
-  red_mushroom: { blocks: /^red_mushroom$/, tool: null, tier: 0, plant: true },
+  // (AND THE BIG ONE'S CAP: two blocks in nine give one or two, forty-five to a cap - a dark forest of them was walked through with the castle three mushrooms short and the
+  //  next small ones on record 599b off, 2026-12-24 07:02. A cap that grew, taken from the ground (world.capFromGround), nothing a hand made beside it; force, for it is no block the dig's natural list knows)
+  red_mushroom: { blocks: /^red_mushroom(_block)?$/, tool: null, tier: 0, plant: true, force: true, filter: (bot, b) => b.name === 'red_mushroom' || (world.capFromGround(bot, b) && !require('./forage').handMadeNear(bot, b.position)) },
   brown_mushroom: { blocks: /^brown_mushroom$/, tool: null, tier: 0, plant: true },
   azalea: { blocks: /^azalea$/, tool: null, tier: 0, plant: true, force: true },
   flowering_azalea: { blocks: /^flowering_azalea$/, tool: null, tier: 0, plant: true, force: true }
@@ -83,7 +86,7 @@ for (const w of WOODS) GATHER[w + '_log'] = { blocks: new RegExp('^' + w + '_log
 GATHER.crimson_stem = { blocks: /^crimson_stem$/, tool: 'axe', tier: 0, log: true }
 GATHER.warped_stem = { blocks: /^warped_stem$/, tool: 'axe', tier: 0, log: true }
 
-const SMELT = { stone: 'cobblestone', glass: 'sand', iron_ingot: 'raw_iron', copper_ingot: 'raw_copper', gold_ingot: 'raw_gold', smooth_stone: 'stone', brick: 'clay_ball', cracked_stone_bricks: 'stone_bricks', charcoal: '#log', cooked_beef: 'beef', cooked_porkchop: 'porkchop', cooked_mutton: 'mutton', cooked_chicken: 'chicken', cooked_rabbit: 'rabbit', cooked_cod: 'cod', cooked_salmon: 'salmon', baked_potato: 'potato', green_dye: 'cactus', lime_dye: 'sea_pickle', terracotta: 'clay' }
+const SMELT = { stone: 'cobblestone', glass: 'sand', iron_ingot: 'raw_iron', copper_ingot: 'raw_copper', gold_ingot: 'raw_gold', smooth_stone: 'stone', brick: 'clay_ball', cracked_stone_bricks: 'stone_bricks', charcoal: '#log', cooked_beef: 'beef', cooked_porkchop: 'porkchop', cooked_mutton: 'mutton', cooked_chicken: 'chicken', cooked_rabbit: 'rabbit', cooked_cod: 'cod', cooked_salmon: 'salmon', baked_potato: 'potato', green_dye: 'cactus', lime_dye: 'sea_pickle', terracotta: 'clay', dried_kelp: 'kelp' }
 const HUNT = { leather: /^(cow|mooshroom)$/, beef: /^(cow|mooshroom)$/, porkchop: /^pig$/, mutton: /^sheep$/, chicken: /^chicken$/, rabbit: /^rabbit$/, feather: /^chicken$/, string: /^(spider|cave_spider)$/, ink_sac: /^squid$/ }
 // (white only: the sheep's own colour. Every other wool is DYED - dyeWool - from any wool held: hunted for, purple wool sent
 //  the bot for sheep with 11 brown wool in the chest, and the recipe route asked for the one tag member the data lists,
@@ -92,7 +95,7 @@ HUNT.white_wool = /^sheep$/
 
 function isLogName (n) { return /_(log|stem)$/.test(n) && !/^stripped_/.test(n) }
 function logCount (bot) { return inv.count(bot, isLogName) }
-function plankOfLog (n) { return n.replace(/_(log|stem)$/, '_planks') }
+function plankOfLog (n) { return n.replace(/^stripped_/, '').replace(/_(log|stem|wood|hyphae)$/, '_planks') }
 
 // ---- crafting table ---------------------------------------------------------------------
 async function tableNear (bot, maxDist = 24) {
@@ -103,13 +106,30 @@ async function tableNear (bot, maxDist = 24) {
 // A table this far off is used (walked to); further, one is made here. One number for the ingredient loop's "will a
 // table be made?" and getTable's "is there one?".
 const TABLE_WALK = 48
+// (A TABLE WORTH THE WALK: one in the pack is put down here in a second and packed up after - so a standing one only where it is a few
+//  steps off, on our level; and one high over a body underground never, while a table can be had here - from the pack or four planks: 'to
+//  the table' climbs out of the rock first. At y34, a table and 178 cobble in the pack, the spare pickaxe went for a table 40 up on the
+//  surface: the old one broke on the way, 48 blocks of rock by hand at 7.5s each, 4 minutes and the night outside, 2026-12-23 02:44)
+function worthTheWalk (bot, t) {
+  const me = bot.entity.position; const p = t.position; const up = p.y - me.y; const home = mem.get().home
+  // (in the rock 'a few steps off' is a tunnel to dig: in arm's reach or not at all; audit)
+  if (inv.has(bot, 'crafting_table') && move.isUnderground(bot)) return act.reach(bot, p, 4)
+  // (round home the standing one, as ever: one put down there is not packed up again - packUpTable - and tables would pile up)
+  if (inv.has(bot, 'crafting_table') && !(home && world.dist3(me, home) <= 24 && !move.isUnderground(bot))) return Math.abs(up) <= 3 && Math.hypot(p.x + 0.5 - me.x, p.z + 0.5 - me.z) <= 8
+  return !(up > 8 && move.isUnderground(bot) && inv.items(bot).filter(i => /_planks$/.test(i.name)).reduce((n, i) => n + i.count, 0) >= 4)
+}
 async function getTable (bot, ctx, { placeHere = false } = {}) {
   // an existing table within a short walk beats placing one (and a tunnel has no room for one)
   let t = placeHere ? null : await tableNear(bot, TABLE_WALK)
-  if (t) return t
+  if (t && worthTheWalk(bot, t)) return t
+  // (passed over, and none to be had or put down here - the castle's own floor takes no table: that one after all, as ever; never
+  //  the one high over a body in the rock, unless it is the only way to one; audit)
+  const passed = () => t && !(t.position.y - bot.entity.position.y > 8 && move.isUnderground(bot)) ? t : null
+  let put = null
   if (!inv.has(bot, 'crafting_table')) {
+    if (ctx && ctx.held) return placeHere ? null : t // (craftItem's: nothing made on the way)
     const ok = await ensure(bot, 'crafting_table', 1, ctx)
-    if (!ok) return null
+    if (!ok) return placeHere ? null : t // (none made: the standing one, wherever it is)
   }
   // place it on the ground next to us
   const me = bot.entity.position.floored()
@@ -126,15 +146,18 @@ async function getTable (bot, ctx, { placeHere = false } = {}) {
   spots.sort((a, b) => a.d - b.d)
   for (const s of spots.slice(0, 6)) {
     if (await act.place(bot, s, 'crafting_table')) {
-      t = bot.blockAt(new Vec3(s.x, s.y, s.z))
-      placedTables.add(`${s.x},${s.y},${s.z}`)
+      put = bot.blockAt(new Vec3(s.x, s.y, s.z))
+      hand.note(bot, s, 'crafting_table')
       log('craft', `placed a crafting table at ${move.fmt(s)}`)
-      return t
+      return put
     }
   }
   // no open cell beside us (a night's dug-in hole is two cells, both ours): make one, as a player does - dig out the
   // quickest block beside us, on something solid, and put the table in the gap (at dawn the tools failed "nowhere to
   // place a crafting table here" and the bot walked off to dig stone bare-handed, 7.5s a block, 2026-09-27)
+  // (BY HAND TOO, with no pickaxe at all: the table is mostly wanted for one. Stone is 7.5s by hand, over the 4s asked of a tool - in a
+  //  shaft of it no gap was ever dug, no pickaxe made, and the whole climb went by hand at that price a block; audit 159)
+  const slowest = inv.bestTool(bot, 'pickaxe', 1) ? 4000 : 16000
   const carve = []
   for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
     for (const dy of [0, 1]) {
@@ -142,19 +165,20 @@ async function getTable (bot, ctx, { placeHere = false } = {}) {
       const b = world.at(bot, p.x, p.y, p.z); const below = world.at(bot, p.x, p.y - 1, p.z)
       if (!b || world.isAirish(b) || !below || !world.isSolid(below) || !world.isSolid(b)) continue
       if (!move.utilitySpotOK(p, { temporary: !home || world.dist3(p, home) > 12 })) continue
-      if (world.waterNear(bot, p, 1)) continue // (a wall of a sealed hole with water behind it: the gap floods it - audit #16)
+      if (world.waterNear(bot, p, 1) || world.lavaNear(bot, p, 1)) continue // (a wall of a sealed hole with water behind it: the gap floods it - audit #16)
       const ms = bot.digTime(b)
-      if (Number.isFinite(ms) && ms < 4000) carve.push({ p, ms })
+      if (Number.isFinite(ms) && ms < slowest) carve.push({ p, ms })
     }
   }
   carve.sort((a, b) => a.ms - b.ms)
-  // (a carved table stays where it is: packing it up would open the wall again - at night, the hole's own wall)
+  // (a carved table stays where it is: packing it up would open the wall again - at night, the hole's own wall. Noted: a climb out of the
+  //  rock takes it along - packUpTables' carved)
   for (const { p } of carve.slice(0, 3)) {
     if (!await act.dig(bot, new Vec3(p.x, p.y, p.z)).catch(() => false)) continue
     if (await act.place(bot, p, 'crafting_table')) {
-      t = bot.blockAt(new Vec3(p.x, p.y, p.z))
+      put = bot.blockAt(new Vec3(p.x, p.y, p.z)); hand.note(bot, p, 'crafting_table', 'c')
       log('craft', `placed a crafting table at ${move.fmt(p)} (dug a gap for it)`)
-      return t
+      return put
     }
     // the table would not go in: the gap is closed again (never a hole left in a shelter's wall) - with the drop picked up
     // first, and any block a wall takes (stone drops cobblestone, grass dirt: guessing from the dug block left it open; #16)
@@ -162,8 +186,9 @@ async function getTable (bot, ctx, { placeHere = false } = {}) {
     const fill = inv.shelterBlock ? inv.shelterBlock(bot) : null
     if (!fill || !await act.place(bot, p, fill.name || fill).catch(() => false)) log('craft', `the gap dug for a table at ${move.fmt(p)} is left OPEN - ${fill ? 'the block would not go back in' : 'nothing in the pack to close it with'}`)
   }
-  log('craft', 'nowhere to place a crafting table here')
-  return null
+  const far = placeHere ? null : passed()
+  log('craft', `nowhere to place a crafting table here${far ? ` - to the one at ${move.fmt(far.position)}` : ''}`)
+  return far
 }
 
 // A table within arm's reach, or null. The nearest table is walked to; when that walk fails (48 blocks is a straight
@@ -179,32 +204,37 @@ async function reachTable (bot, ctx) {
   log('craft', `no way to the table at ${move.fmt(table.position)} - putting one down here`)
   table = await getTable(bot, ctx, { placeHere: true })
   // (a stopgap: packed up with the task's other tables even beside home, where the home table stands - a carved one is
-  //  not in placedTables and stays in its wall)
-  if (table && placedTables.has(`${table.position.x},${table.position.y},${table.position.z}`)) stopgapTables.add(`${table.position.x},${table.position.y},${table.position.z}`)
+  //  not made one and stays in its wall)
+  if (table && hand.tables().some(t => !t.kind && at(t, table.position))) hand.note(bot, table.position, 'crafting_table', 's')
   return table && act.reach(bot, table.position, 4) ? table : null
 }
 
 // Pick up the tables we placed away from home (saves 4 planks, leaves no litter) - once the task that wanted them is
 // over, not after each craft: the dawn's pickaxe, axe and sword put down and picked up three tables in 20s (2026-09-27)
-const placedTables = new Set() // tables this runtime put down for a craft (the ones it may pick up)
-const stopgapTables = new Set() // ...of them, the ones put down because the table there had no way to it (never kept)
-async function packUpTables (bot) {
-  for (const k of [...placedTables]) {
-    const [x, y, z] = k.split(',').map(Number)
-    const t = bot.blockAt(new Vec3(x, y, z))
-    if (!t || t.name !== 'crafting_table') { placedTables.delete(k); continue }
-    if (world.dist3(t.position, bot.entity.position) > 8) continue // (walked off: it stays, a player's litter)
-    await packUpTable(bot, t)
+// (WHICH ONES ARE MINE is hand.js's, kept over a restart: known to the running program only, and dropped the first time the look came from too far to see
+//  them, every table walked off from stood for good, 2026-12-25. One of a carved kind is left in its wall, but by a climb that moves on: carved)
+const at = (a, b) => a.x === b.x && a.y === b.y && a.z === b.z
+const tableNot = new Map() // 'x,y,z' -> the day it was not to be had, or is let stand: not asked again that day
+async function packUpTables (bot, { carved = false, only = null } = {}) { // (only: 'x,y,z' of the ones asked about)
+  for (const t of hand.tables()) {
+    if (only && !only.has(`${t.x},${t.y},${t.z}`)) continue
+    if (t.kind === 'carved' && !carved) continue
+    if (world.dist3(t, bot.entity.position) > 8) continue // (walked off: it stays, till I am by it again)
+    const b = bot.blockAt(new Vec3(t.x, t.y, t.z))
+    if (b && b.name === 'crafting_table') await packUpTable(bot, b, t.kind, !!only)
   }
 }
-async function packUpTable (bot, t) {
-  const home = mem.get().home
-  const key = t && `${t.position.x},${t.position.y},${t.position.z}`
-  if (!t || !placedTables.has(key)) return
-  if (!stopgapTables.has(key) && ((home && world.dist3(t.position, home) < 12) || move.insideHut(t.position))) return
-  placedTables.delete(key); stopgapTables.delete(key)
-  if (mem.get().tables.some(p => p.x === t.position.x && p.y === t.position.y && p.z === t.position.z)) return
-  await act.dig(bot, t.position, { force: true })
+async function packUpTable (bot, t, kind, midway = false) {
+  const p = t.position; const key = `${p.x},${p.y},${p.z}`; const lived = [mem.get(), ...Object.values(mem.get().bases || {})].filter(Boolean)
+  // (a home I moved away from is one still, its table with it)
+  if (kind !== 'stopgap' && (lived.some(r => r.home && world.dist3(p, r.home) < 12) || move.insideHut(p))) return
+  if (lived.some(r => (r.tables || []).some(q => at(q, p)))) return
+  const today = require('./day').dayNo(bot); if (tableNot.get(key) === today) return
+  // (dug with force: never in what somebody has built round it since)
+  const by = move.inForeign(p) ? "someone else's place" : hand.strangerBy(bot, p)
+  if (by === '?') return
+  if (by) { tableNot.set(key, today); log('craft', `my table at ${key} stays: ${by === "someone else's place" ? 'it stands in ' + by : by + ' is by it and none of mine'}`); return }
+  if (!await act.dig(bot, p, { force: true })) { if (!midway) tableNot.set(key, today); return } // (missed in the middle of the work: the task's end asks once more; audit)
   await act.collectDrops(bot, { radius: 5, maxMs: 4000 })
 }
 
@@ -333,6 +363,18 @@ function chooseRecipe (bot, itemName, n = 1, stack = null, { noBank = false } = 
   // site every species the castle places is reserved, and two sticks went looking for bamboo - 170 blocks back toward home
   // and down into a cave - with dark oak all round (2026-11-15 14:11)
   const stockOf = nm0 => /_(planks|log)$/.test(nm0) ? reachableWood(bot, nm0, noBank) : (have[nm0] || 0)
+  // THE CHESTS ARE IN HAND for any ingredient but wood (woodTrip prices wood's own way): within a withdraw's walk, a banked
+  // ingredient costs the withdraw the ensure makes first, not the getting. Pack only, 27 banked bones priced as a skeleton
+  // hunt, and bone meal went by the bone block - a block made only of bone meal: "no recipe and no source for bone_block",
+  // the meal never made, 2026-11-16 01:37
+  const bankedOf = nm0 => { if (!bankReach || /_(planks|log)$/.test(nm0)) return 0; try { const b0 = require('./build'); const st = b0.cachedStatus ? b0.cachedStatus(bot) : null; const claim = Math.max((st && st.need && st.need[nm0]) || 0, base().buildNeedOf(nm0)); return Math.max(0, base().bankCount(nm0) - claim) } catch { return 0 } } // (the build's own banked stock - the whole build's need, the window's claim at least - stays the build's: priced at its getting, as before; audit F103-1)
+  // AN INGREDIENT MADE ONLY OF WHAT IS BEING MADE is no way to it unless held (a storage block un-crafted: bone meal of a
+  // bone block of bone meal) - the chain refuses its making as a cycle one step down, after the recipe was chosen
+  const onlyOfMe = nm0 => {
+    if (GATHER[nm0] || SMELT[nm0] || HUNT[nm0]) return false
+    const it = md.itemsByName[nm0]; const rr = it && md.recipes[it.id]
+    return !!(rr && rr.length) && rr.every(q => Object.keys(recipeIngredients(q)).some(k => md.items[k] && md.items[k].name === itemName))
+  }
   let best = null; let bestCost = Infinity
   for (const r of rs) {
     // (never a recipe of something already being made up the chain: that is the cycle, not a route)
@@ -345,9 +387,10 @@ function chooseRecipe (bot, itemName, n = 1, stack = null, { noBank = false } = 
     for (const [id, per] of Object.entries(recipeIngredients(r))) {
       const nm = md.items[id] ? md.items[id].name : null
       if (!nm) { cost += 1e6; continue }
-      let h = have[nm] || 0
+      let h = (have[nm] || 0) + bankedOf(nm)
       if (/_planks$/.test(nm)) h += (have[nm.replace('_planks', '_log')] || 0) * 4
       const short = Math.max(0, per * crafts - h)
+      if (short && onlyOfMe(nm)) { cost += 1e6; continue }
       cost += (short ? short * unitCost(nm) + woodTrip(nm, short) : 0) + per * crafts * 0.01 // (ties: the smaller order)
       // (the build's own wood, held or not: spent here, it is fetched again for the build. A handful (sticks, a table, a
       //  tool: <=16 planks) rides the build's own wood trip - three times a plank's price; more than that is a trip of its
@@ -374,7 +417,14 @@ function chooseRecipe (bot, itemName, n = 1, stack = null, { noBank = false } = 
 // tool - sees the items being made above it, with no ctx to thread by hand: two loops of that shape in one day, each
 // through a caller that dropped ctx.stack (keepTool's axe, placeChest's chest), 2026-09-29; audit
 const chainStore = new (require('async_hooks').AsyncLocalStorage)()
+// (A SERVER WAND IS NEVER MADE: it is no tool here (inventory.js isWand), so a made one is never held and the next call
+//  made another - every path that asks for one, not just the worn-out tool's; said once a name; audit F107-3)
+const wandRefusedSaid = new Set()
 async function ensure (bot, name, count, ctx = {}) {
+  if (inv.isWand(name)) {
+    if (!wandRefusedSaid.has(name)) { wandRefusedSaid.add(name); log('craft', `ensure ${name}: a server wand here - never made (no tool of it); the work goes by hand or a better tool`) }
+    return false
+  }
   const outer = chainStore.getStore()
   const depth = Math.max(ctx.depth || 0, outer ? outer.depth : 0)
   if (depth > 12) { log('craft', `ensure ${name}: too deep`); return false }
@@ -383,17 +433,24 @@ async function ensure (bot, name, count, ctx = {}) {
   const inner = { depth: depth + 1, stack: new Set([...stack, name]) }
   return chainStore.run(inner, () => ensureInner(bot, name, count, ctx, depth, inner.stack))
 }
+// OURS, IN THE PACK OR ON THE BODY: the dress reflex puts a new piece of armour on within a tick, out of the pack's count -
+// every iron piece "the server did not hand over", ten times since 11-15, the gear task a failure and cooled with it worn
+function wornCount (bot, name) { return Object.values(inv.wornArmor(bot)).filter(i => i && i.name === name).length }
 async function ensureInner (bot, name, count, ctx, depth, chain) {
   const c2 = Object.assign({}, ctx, { depth: depth + 1, stack: chain })
   let tries = 0
-  while (inv.count(bot, name) < count) {
+  // (what was worn before is no answer - a second one is asked for by its count; one put on since is the one asked for)
+  const worn0 = wornCount(bot, name); const held = () => inv.count(bot, name) + Math.max(0, wornCount(bot, name) - worn0)
+  while (held() < count) {
     await new Promise(r => setImmediate(r)) // yield: never spin on resolved promises
     if (ctx.shouldStop && ctx.shouldStop()) return false
-    if (++tries > 6) { log('craft', `ensure ${name}: giving up at ${inv.count(bot, name)}/${count}`); return false }
-    const short = count - inv.count(bot, name)
-    log('craft', `${'  '.repeat(depth)}ensure ${name} x${count} (have ${inv.count(bot, name)}, try ${tries})`)
+    if (++tries > 6) { log('craft', `ensure ${name}: giving up at ${held()}/${count}`); return false }
+    const short = count - held()
+    log('craft', `${'  '.repeat(depth)}ensure ${name} x${count} (have ${held()}, try ${tries})`)
     // 1) bank
-    if (!ctx.noWithdraw) {
+    // (ctx.fresh: A TRIP FOR IT BRINGS IT IN - the shortfall was reckoned with the chests counted. One diamond short with one in the chest, the trip was that one taken out and put back,
+    //  "brought 1", every six seconds of a morning, 2026-12-24. Its tools still come out of them)
+    if (!ctx.noWithdraw && ctx.fresh !== name) {
       const got = await base().withdraw(bot, name, short).catch(() => 0)
       if (got > 0) continue
     }
@@ -406,9 +463,11 @@ async function ensureInner (bot, name, count, ctx, depth, chain) {
     else if (SMELT[name]) ok = await smelt().smeltItem(bot, name, short, c2)
     // wool: shorn when there are shears (any colour counts - it is dyed), killed for otherwise
     else if (/_wool$/.test(name) && name !== 'white_wool') ok = await dyeWool(bot, name, short, c2)
+    // (A STRIPPED LOG IS AN AXE'S WORK ON A PLAIN ONE, no recipe: "no source for stripped_oak_log" held the wood made of four of them, and 39 of the castle's beams stayed lying the wrong way, 2026-12-24)
+    else if (STRIPPED_RE.test(name)) ok = await stripLogs(bot, name, short, c2)
     else if (HUNT[name]) ok = /_wool$/.test(name) ? await food().woolFor(bot, short, c2) : await food().huntFor(bot, name, short, c2)
     else ok = await craftItem(bot, name, short, c2)
-    if (!ok) return inv.count(bot, name) >= count
+    if (!ok) return held() >= count
   }
   return true
 }
@@ -428,6 +487,14 @@ async function gatherItem (bot, name, n, ctx) {
   if (g.clay) return require('./clay').gather(bot, n, ctx)
   if (g.plant) return gather().pickPlants(bot, g.blocks, name, n, Object.assign({}, ctx, { filter: g.filter ? b => g.filter(bot, b) : null, force: !!g.force }))
   return gather().mine(bot, name, g, n, ctx)
+}
+
+const STRIPPED_RE = /^stripped_\w+_log$/
+async function stripLogs (bot, name, n, ctx) {
+  const plain = name.replace(/^stripped_/, '')
+  if (!inv.bestTool(bot, 'axe', 1) && !await keepTool(bot, 'axe', { shouldStop: ctx.shouldStop })) return false // (the axe before the logs: made after them, its sticks were cut from the very log to be stripped)
+  if (inv.count(bot, plain) < n && !await ensure(bot, plain, n, ctx) && !inv.count(bot, plain)) return false
+  return await require('./forage').strip(bot, Math.min(n, inv.count(bot, plain)), { shouldStop: ctx.shouldStop, node: name, only: true }) > 0
 }
 
 async function makePlanks (bot, name, n, ctx) {
@@ -461,10 +528,19 @@ async function plankUp (bot, logName, crafts) {
   const item = md.itemsByName[name]
   const k = Math.min(crafts, inv.count(bot, logName))
   if (!item || k <= 0) return false
-  const r = bot.recipesFor(item.id, null, 1, null)[0]
+  // (bark and stripped wood too: the recipe's slot is the species' whole log tag and the data names its one member, the
+  //  plain log - the grid gets what we hold, as the dyed wool's does)
+  const { Recipe } = require('prismarine-recipe')(bot.registry)
+  const r = isLogName(logName) ? bot.recipesFor(item.id, null, 1, null)[0] : new Recipe({ ingredients: [md.itemsByName[logName].id], result: { id: item.id, count: 4 } })
   if (!r) return false
   const before = inv.count(bot, name)
   try { for (let i = 0; i < k; i++) { await bot.craft(r, 1, null); await move.sleep(80) } } catch (e) { log('craft', `planks craft failed: ${e.message}`) }
+  if (!isLogName(logName)) {
+    // (refused by the server: the wood stays in the 2x2 grid, out of the pack's count, and spoils every 2x2 craft after it -
+    //  its correction awaited, then the grid emptied back into the pack; audit 121)
+    await move.sleep(500)
+    for (let s = 1; s <= 4; s++) if (bot.inventory.slots[s]) { log('craft', `${logName} left in the grid - taken back`); await bot.putAway(s).catch(e => log('craft', `grid not emptied: ${e.message}`)) }
+  }
   for (let i = 0; i < 8 && inv.count(bot, name) <= before; i++) await move.sleep(100)
   return inv.count(bot, name) > before
 }
@@ -533,10 +609,12 @@ function pickWood (bot, needPlanks, avoid, { noWalk = false } = {}) {
 // dropped). The keep is every recipe's ingredients for this item AND for everything the ensure chain above it is making - a
 // shield's planks were crafted with the shield's and the chestplate's iron in the pack (audit 2026-10-03) - and the white
 // a dyed wool is made from (its recipe names another colour). The caller re-reaches its table if the deposit walked it off.
-async function slotForResult (bot, name, perCraft) {
+// (also: more of the chain's own to keep - a smelt's input is no recipe's ingredient)
+async function slotForResult (bot, name, perCraft, also = []) {
   if (inv.freeSlots(bot) > 0 || inv.items(bot).some(i => i.name === name && i.count + perCraft <= i.stackSize)) return
   const md = world.data(bot); const keep = new Set()
   const chain = chainStore.getStore()
+  for (const nm of also) keep.add(nm)
   for (const nm of new Set([name, ...((chain && chain.stack) || [])])) {
     const it = md.itemsByName[nm]
     for (const rr of (it && md.recipes[it.id]) || []) for (const id of Object.keys(recipeIngredients(rr))) if (md.items[id]) keep.add(md.items[id].name)
@@ -545,11 +623,27 @@ async function slotForResult (bot, name, perCraft) {
   await base().roomToCraft(bot, keep).catch(() => {})
 }
 
+// (the build's own wood is a tree to fell for something else only while none of it is in reach - pickWood's rule)
+function freshWood (bot, sp) { let r = null; try { r = require('./materials').reservedSpecies(bot) } catch {} return !r || !r.has(sp) || reachableWood(bot, sp) === 0 }
+// A THING MADE OF ONE WOOD, WHICHEVER IT IS (a boat): the wood held or nearest known, and another the search for it comes upon first makes its own. At spawn, bare, the boat was to
+// be of dark oak, 2700b off, with every other tree passed by, 2026-12-24 04:02
+async function ensureWooden (bot, suffix, ctx = {}) {
+  const md = world.data(bot); const has = sp => !!md.itemsByName[sp + suffix]
+  const w = preferredWood(bot, 5); const name = (has(w) ? w : 'oak') + suffix; const t0 = Date.now()
+  // (five planks of a wood that has come into the pack since: its boat - the build's own only when it was the choice)
+  const heldWood = () => { const c = inv.counts(bot); return WOODS_ALL.find(sp => has(sp) && (c[sp + '_planks'] || 0) + 4 * (c[sp + '_log'] || 0) >= 5 && (sp === w || freshWood(bot, sp))) || null }
+  if (await ensure(bot, name, inv.count(bot, name) + 1, Object.assign({}, ctx, { orWood: sp => has(sp) && freshWood(bot, sp), heldWood }))) return true
+  const o = require('./gather').lastChopOutcome()
+  return !!(o && o.outcome === 'other-wood' && o.at >= t0 && has(o.other)) && ensure(bot, o.other + suffix, inv.count(bot, o.other + suffix) + 1, ctx)
+}
 async function craftItem (bot, name, n, ctx) {
   const md = world.data(bot)
   const item = md.itemsByName[name]
   if (!item) { log('craft', `unknown item ${name}`); return false }
-  const r = chooseRecipe(bot, name, n, ctx && ctx.stack, { noBank: !!(ctx && ctx.noWithdraw) })
+  // (ctx.held: OF WHAT IS IN THE PACK OR NOT AT ALL - the recipe its items make, never a step for another. The camp bed's three planks
+  //  were withdrawn, the chooser's tally of the build's wood was full, and it went to fell a birch for others; audit)
+  const heldOnly = !!(ctx && ctx.held)
+  const r = heldOnly ? bot.recipesFor(item.id, null, 1, true)[0] : chooseRecipe(bot, name, n, ctx && ctx.stack, { noBank: !!(ctx && ctx.noWithdraw) })
   if (!r) { log('craft', `no recipe and no source for ${name}`); return false }
   const perCraft = r.result.count || 1
   const crafts = Math.ceil(n / perCraft)
@@ -560,7 +654,7 @@ async function craftItem (bot, name, n, ctx) {
     // a 3x3 recipe needs the table FIRST - making the table after the ingredients spends their planks. Asked on every
     // pass, from where we stand now: getting an ingredient can walk us away from the table we meant to use (the
     // chest's planks came from a tree 60 blocks from home; the table made there ate 4 of the 8, 2026-09-24)
-    if (recipeNeedsTable(r) && !(await tableNear(bot, TABLE_WALK)) && !inv.has(bot, 'crafting_table')) {
+    if (recipeNeedsTable(r) && !heldOnly && !(await tableNear(bot, TABLE_WALK).then(t => t && worthTheWalk(bot, t))) && !inv.has(bot, 'crafting_table')) {
       if (!await ensure(bot, 'crafting_table', 1, ctx)) return false
     }
     let short = false
@@ -579,11 +673,22 @@ async function craftItem (bot, name, n, ctx) {
       }
       if (inv.count(bot, ing) < per * crafts) {
         short = true
-        if (!await ensure(bot, ing, total, ctx)) {
+        // (any planks do: said to the search, gather.chop's orWood. The build's own wood only as a fresh tree - none of it in reach to be spent; pickWood's rule)
+        const does = sp => md.recipes[item.id].some(rr => Object.keys(recipeIngredients(rr)).some(k => md.items[k] && md.items[k].name === sp + '_planks'))
+        let res0 = null; const orWood = sp => { if (!does(sp)) return false; if (!res0) { try { res0 = require('./materials').reservedSpecies(bot) } catch { res0 = new Set() } } return !res0.has(sp) || fresh(sp) }; const orWoodUp = sp => orWood(sp) || !!(ctx && ctx.orWood && ctx.orWood(sp))
+        // (once a species for 2s: the filter runs for every log in a forest)
+        const freshAt = new Map(); const fresh = sp => { const o = freshAt.get(sp); if (o && Date.now() - o.at < 2000) return o.v; const v = reachableWood(bot, sp) === 0; freshAt.set(sp, { at: Date.now(), v }); return v }
+        // (AND WOOD THAT HAS COME INTO THE PACK SINCE: oaks felled on the way for a boat, seven logs and three planks over, and the search for spruce for two sticks
+        //  went on past them for seven minutes, till night, 2026-12-24 03:45. The build's own last - in hand, before a walk with nothing in sight: preferredWood's rule)
+        const heldWood = () => { const c = inv.counts(bot); const l = WOODS_ALL.filter(sp => (c[sp + '_planks'] || 0) + 4 * (c[sp + '_log'] || 0) >= total && (orWood(sp) || does(sp))); return l.find(sp => !res0.has(sp)) || l[0] || null }
+        const t0 = Date.now()
+        if (!await ensure(bot, ing, total, /_planks$/.test(ing) ? Object.assign({}, ctx, { orWood: orWoodUp, heldWood: () => heldWood() || (ctx && ctx.heldWood ? ctx.heldWood() : null) }) : ctx)) {
           // a wood that doesn't grow here (chosen for a log or two in the pack): any planks do, so the wood that does
           // grow here - "chop acacia_log: no trees found" with oaks all round, two sticks never made (2026-09-24)
           const alt = /_planks$/.test(ing) && world.findBlocks(bot, /_log$/, { maxDistance: 64, count: 4, filter: b => require('./gather').treeOK(b) })[0]
-          const ing2 = alt ? alt.name.replace(/_log$/, '_planks') : null
+          const o = require('./gather').lastChopOutcome(); const seen = /_planks$/.test(ing) && o && o.outcome === 'other-wood' && o.at >= t0 ? o.other : null
+          if (seen && res0 && res0.has(seen) && !fresh(seen)) noteReservedSpent(bot, seen, total)
+          const ing2 = seen ? seen + '_planks' : alt ? alt.name.replace(/_log$/, '_planks') : null
           const takes = ing2 && ing2 !== ing && md.recipes[item.id].some(rr => Object.keys(recipeIngredients(rr)).some(k => md.items[k].name === ing2))
           if (!takes || !await ensure(bot, ing2, total, ctx)) { log('craft', `can't get ${total} ${ing} for ${name}`); return false }
         }
@@ -606,7 +711,8 @@ async function craftItem (bot, name, n, ctx) {
   const doCrafts = Math.max(1, afford)
   await slotForResult(bot, name, perCraft)
   if (table && !act.reach(bot, table.position, 4)) { table = await reachTable(bot, ctx); if (!table) return false } // (by reach, not by the walk's length; audit)
-  const before = inv.count(bot, name)
+  const ours = () => inv.count(bot, name) + wornCount(bot, name)
+  const before = ours()
   // one craft per call: a batched craft on Paper races the server's slot updates and the client's
   // view of the grid goes stale after the first result ("missing ingredient", results on the cursor
   // dropped when the window closes)
@@ -624,19 +730,19 @@ async function craftItem (bot, name, n, ctx) {
       try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch {}
       await move.sleep(500)
       await act.collectDrops(bot, { radius: 4, maxMs: 2500 })
-      if (inv.count(bot, name) > before) { log('craft', `craft ${name} reported "${e.message}" after ${inv.count(bot, name) - before} made - keeping those`); break }
+      if (ours() > before) { log('craft', `craft ${name} reported "${e.message}" after ${ours() - before} made - keeping those`); break }
       log('craft', `craft ${name} failed: ${e.message}`)
       if (inv.freeSlots(bot) === 0) await base().makeRoom(bot, 2).catch(() => {})
       return false
     }
   }
   // the server is the authority on what was crafted: give its inventory sync a moment
-  for (let i = 0; i < 10 && inv.count(bot, name) <= before; i++) await move.sleep(150)
+  for (let i = 0; i < 10 && ours() <= before; i++) await move.sleep(150)
   await move.sleep(300)
-  const made = inv.count(bot, name) - before
+  const made = ours() - before
   if (made > 0) log('craft', `crafted ${made} ${name}`)
   else { log('craft', `craft ${name}: the server did not hand over the result - picking up anything that fell`); await act.collectDrops(bot, { radius: 4, maxMs: 3000 }) }
-  return inv.count(bot, name) > before
+  return ours() > before
 }
 
 // A dyed wool: its dye (ensured - the flowers, the mixes) and WHITE wool, as a player dyes it - never another colour: the
@@ -671,14 +777,17 @@ function dyedRecipe (bot, name, table) {
 // Craft `name` up to `crafts` times from what the pack holds - never withdraws or gathers (the caller put the
 // ingredients in the pack). One craft per call, the table only when the recipe needs it, verified by the
 // inventory. Returns the number of crafts that happened.
-async function craftTimes (bot, name, crafts, { shouldStop } = {}) {
+async function craftTimes (bot, name, crafts, { shouldStop, spareOf = null } = {}) {
   const md = world.data(bot)
   const item = md.itemsByName[name]
   if (!item || crafts <= 0) return 0
   // (a dyed wool only ever from white: the data's recipe names the tag's one member it lists, and would dye a held black
   //  wool - a colour the build wants as itself; dyeWool)
   const dyed = /_wool$/.test(name) && name !== 'white_wool'
-  const any = dyed ? dyedRecipe(bot, name, true) : (bot.recipesFor(item.id, null, 1, true)[0] || dyedRecipe(bot, name, true))
+  // (spareOf: how many of an item this craft may take - a dye has a recipe for every plant that gives it)
+  const fits = r => !spareOf || (r.delta || []).every(d => d.count >= 0 || spareOf((md.items[d.id] || {}).name) >= -d.count)
+  const pick = t => bot.recipesFor(item.id, null, 1, t).find(fits) || dyedRecipe(bot, name, t)
+  const any = dyed ? dyedRecipe(bot, name, true) : pick(true)
   if (!any) { log('craft', `can't craft ${name} from what i hold`); return 0 }
   let table = null
   if (any.requiresTable) {
@@ -692,7 +801,7 @@ async function craftTimes (bot, name, crafts, { shouldStop } = {}) {
   let i = 0
   for (; i < crafts; i++) {
     if (shouldStop && shouldStop()) break
-    const r1 = dyed ? dyedRecipe(bot, name, table) : (bot.recipesFor(item.id, null, 1, table)[0] || dyedRecipe(bot, name, table))
+    const r1 = dyed ? dyedRecipe(bot, name, table) : pick(table)
     if (!r1) break
     try {
       if (table) await require('./act').settleAfterClose(bot) // (bot.craft opens the table itself: a craft right after a chest sweep timed out like an open, 2026-09-28)
@@ -735,14 +844,22 @@ function packMakes (bot, name) {
 async function keepTool (bot, kind, { minUses = 4, noWithdraw = null, shouldStop, stack = null } = {}) {
   if (inv.bestTool(bot, kind, minUses)) return true
   if (makingTool.has(kind)) return false
+  const spot = t => `${t.x},${t.y},${t.z}`; const outer = !makingTool.size; const stood = new Set(hand.tables().map(spot)); const cancelled = require('./control').token()
   makingTool.add(kind)
-  try { return await keepToolInner(bot, kind, { minUses, noWithdraw, shouldStop, stack }) } finally { makingTool.delete(kind) }
+  // (AND ITS TABLE BACK INTO THE PACK BEFORE THE WORK GOES ON: a tool worn out mid-way is made where the body stands and the next step leads off - the next tree, the site. The task's end
+  //  takes only what is within 8 of it by then: of the axes and the pickaxe made on the way 2026-12-25 four tables stood in the woods for good, and each cost a new one at home. The
+  //  mine did this for its own pick already. One it put down for this alone - never one that stood there before; the carved stay in their wall, as ever)
+  try { return await keepToolInner(bot, kind, { minUses, noWithdraw, shouldStop, stack }) } finally {
+    makingTool.delete(kind)
+    if (outer && !cancelled()) { const mine = new Set(hand.tables().map(spot).filter(k => !stood.has(k))); if (mine.size) await packUpTables(bot, { only: mine }).catch(e => log('craft', `taking the table back threw: ${e.message}`)) }
+  }
 }
 async function keepToolInner (bot, kind, { minUses, noWithdraw, shouldStop, stack }) {
   // (iron only where the tier is the point - the pickaxe, for the ore: three ingots on an axe are a third of a
   //  chestplate, and iron is what runs short. The build plan's wanted set can't answer "spare": the armour's iron is
   //  not in it; audit 2026-09-28)
   const want = kind === 'pickaxe' && inv.count(bot, 'iron_ingot') >= 3 ? `iron_${kind}` : inv.count(bot, 'cobblestone') >= 3 ? `stone_${kind}` : `wooden_${kind}`
+  if (inv.isWand(want)) return false // (a server wand is no tool - ensure refuses it; by hand until a better one can be made)
   // (MADE WHERE IT IS NEEDED - the pack holds all of one now, a table with it: a craft of a second or two beats any chest
   //  walk, and that walk is made with the worn-out tool's work undone. At the mine's ore, 20 below the surface with home
   //  "near" (64b), the chest walk for a banked stone pickaxe climbed 11 andesite by hand at 7.5s a block, timed out at
@@ -754,4 +871,4 @@ async function keepToolInner (bot, kind, { minUses, noWithdraw, shouldStop, stac
   log('craft', ok ? `the ${kind} wore out - made a ${want}` : `the ${kind} wore out and no ${want} could be made${nw ? ' from the pack' : ''}`)
   return ok
 }
-module.exports = { keepTool, packUpTables, ensure, craftItem, craftTimes, plankUp, getTable, chooseRecipe, GATHER, SMELT, HUNT, WOODS, isLogName, logCount, plankOfLog, preferredWood }
+module.exports = { slotForResult, worthTheWalk, packMakes, keepTool, packUpTables, ensure, craftItem, craftTimes, plankUp, getTable, chooseRecipe, GATHER, SMELT, HUNT, WOODS, isLogName, logCount, plankOfLog, ensureWooden, preferredWood }

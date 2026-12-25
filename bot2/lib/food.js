@@ -25,7 +25,7 @@ const WOOL_TRIP_REACH = 400 // (the wool trip's remembered flocks: a day trip ou
 // mutton or a wool kill would empty the pen the wool grows in; pen.js, 2026-09-29)
 function animals (bot, re, maxDist = 48) {
   const me = bot.entity.position
-  return Object.values(bot.entities).filter(e => e && e.name && re.test(e.name) && e.position && e.position.distanceTo(me) <= maxDist && !isBaby(bot, e) && !pen().inPen(e.position) && !move.inForeign(e.position) && !(Date.now() - (unreachable.get(e.id) || 0) < 3 * 60000))
+  return Object.values(bot.entities).filter(e => e && e.name && re.test(e.name) && e.position && e.position.distanceTo(me) <= maxDist && !isBaby(bot, e) && !pen().penned(e.position) && !move.inForeign(e.position) && !(Date.now() - (unreachable.get(e.id) || 0) < 3 * 60000))
     .sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))
 }
 // A baby: the ageable "baby" flag, read by name from the registry's metadata keys as the wool byte is (the index moves
@@ -47,7 +47,9 @@ function huntable (bot, list, itemName) {
   for (const e of list) byKind[e.name] = (byKind[e.name] || 0) + 1
   const critical = bot.food <= 8 && inv.foodPoints(bot) < 8
   const taken = {}
+  const herd = list.some(e => e.name === 'cow') && herdHold(bot) // (the cattle pen's breeders to be)
   return list.filter(e => {
+    if (herd && e.name === 'cow' && pen().cows.mayLead(e.position)) return false
     if (critical || /wool$/.test(itemName) || itemName === 'string') return true
     const n = byKind[e.name]
     const allowed = n >= 3 ? n - 2 : n - 1
@@ -64,7 +66,7 @@ const SIGHT_REFRESH = 10 * 60000
 function noteMob (e) {
   if (!e || !e.position || !e.name) return
   const p = e.position.floored()
-  if (pen().inPen(p) || move.inForeign(p)) return // (a penned flock is not game; another's farm is not ours to hunt)
+  if (pen().penned(e.position) || move.inForeign(p)) return // (a penned flock is not game; another's farm is not ours to hunt)
   const l = ((mem.get().mobs || {})[e.name]) || []
   const near = l.find(q => world.dist2(q, p) < 32)
   if (near && Date.now() - (near.t || 0) < SIGHT_REFRESH) return
@@ -94,8 +96,9 @@ function noteMob (e) {
 function surfaceSpot (p) { return p.sky !== false }
 // (the same reading for a sheep in sight: on the column's top ground - a forest's leaves and logs are no ground)
 function onTop (e) { try { return reflex.onSurface(e) } catch { return true } }
+// (and the squid, for its ink: one spot known in three months of rivers and lakes crossed - black dye has no other source here, 2026-12-23)
 function install (bot) {
-  bot.on('entitySpawn', e => { try { if (e && e.name && FOOD_ANIMALS.test(e.name) && !isBaby(bot, e)) noteMob(e) } catch {} })
+  bot.on('entitySpawn', e => { try { if (e && e.name && (FOOD_ANIMALS.test(e.name) || e.name === 'squid') && !isBaby(bot, e)) noteMob(e) } catch {} })
 }
 // The tracked range: animals the client is shown at all - out to here they count as found (a search stopped only for one
 // within 48 and walked past flocks in plain view)
@@ -109,10 +112,13 @@ function forgetAt (re, spot) {
 // pathfinder itself, and from inside the safehouse the planner never routes through the door - 2026-09-22 the bot
 // stood in the hut a whole morning "chasing" the same sheep, 30s at a time, with nothing logged.
 const unreachable = new Map() // entity id -> when
-async function killAnimal (bot, e, { maxMs = 30000 } = {}) {
+// (allowZones: the pen it stands in; axe: no sword's sweep among the ones kept - its slower swing waited for; collect: false - the caller picks up)
+async function killAnimal (bot, e, { maxMs = 30000, allowZones = [], axe = false, collect = true } = {}) {
   const t0 = Date.now()
   if (move.insideHut(bot.entity.position.floored())) await move.crossDoor(bot, new goals.GoalNear(e.position.x, e.position.y, e.position.z, 2)).catch(() => {})
-  await inv.equipWeapon(bot)
+  const ax = axe ? inv.bestTool(bot, 'axe', 0) : null
+  if (ax) await bot.equip(ax, 'hand').catch(() => {}); else await inv.equipWeapon(bot)
+  const swing = ax ? 1300 : 650
   let lastHit = 0
   let best = Infinity; let bestAt = Date.now()
   while (e.isValid && Date.now() - t0 < maxMs) {
@@ -121,10 +127,10 @@ async function killAnimal (bot, e, { maxMs = 30000 } = {}) {
     // no closer in 10s: it can't be reached from here - leave it
     if (d < best - 0.5) { best = d; bestAt = Date.now() } else if (d > 3.3 && Date.now() - bestAt > 10000) { unreachable.set(e.id, Date.now()); log('food', `can't reach the ${e.name} ${Math.round(d)}b away - leaving it`); break }
     if (d > 3) {
-      bot.pathfinder.setMovements(move.movementsFor(bot, { dig: false, place: false }))
+      bot.pathfinder.setMovements(move.movementsFor(bot, { dig: false, place: false, allowZones }))
       bot.pathfinder.setGoal(new goals.GoalFollow(e, 1.5), true)
     }
-    if (d <= 3.3 && Date.now() - lastHit > 650) {
+    if (d <= 3.3 && Date.now() - lastHit > swing) {
       await bot.lookAt(e.position.offset(0, (e.height || 1) * 0.6, 0), true).catch(() => {})
       bot.attack(e); lastHit = Date.now()
     }
@@ -132,7 +138,7 @@ async function killAnimal (bot, e, { maxMs = 30000 } = {}) {
   }
   try { bot.pathfinder.setGoal(null) } catch {}
   const dead = !e.isValid
-  if (dead) await act.collectDrops(bot, { radius: 6, maxMs: 6000 })
+  if (dead && collect) await act.collectDrops(bot, { radius: 6, maxMs: 6000 })
   return dead
 }
 
@@ -145,8 +151,20 @@ async function toInSight (bot, e, ctx) {
 }
 
 // Kill animals until `n` more of `itemName` are in the pack.
+// THE WILD COWS ARE THE HERD'S while it forms (pen.wantsWild) - unless we starve. Asked before any walk too: with the kill
+//  alone refused, a leather trip walked to the herd, explored round it and came home with nothing
+// WHERE THE LAST HUNT FOUND NOTHING, and when: that country is hunted out, not the world. An empty hunt by home shut the search 2200 blocks off, a body with hp 7, hunger
+// 15 and no meal walking on past whatever stood there, 2026-12-24 07:48
+const HUNTED_R = 300
+function huntedOut (bot, ms) { const l = mem.get().lastHuntEmpty; if (!l) return false; const at = typeof l === 'number' ? mem.get().home : l /* (an older record had no place: home's) */; return Date.now() - (l.t || l) < ms && (!at || world.dist2(at, bot.entity.position) < HUNTED_R) }
+// AN ANIMAL TO EAT IN VIEW that the hunt would take - stockFood's own kinds and reach, huntable's own rule
+const GAME = ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit']; const GAME_R = 40
+function prey (bot) { return GAME.some(item => !(item === 'beef' && herdHold(bot)) && huntable(bot, animals(bot, craft().HUNT[item], GAME_R), item).length > 0) }
+function herdHold (bot) { return !(bot.food <= 8 && inv.foodPoints(bot) < 8) && pen().cows.wantsWild(bot) }
 async function huntFor (bot, itemName, n, ctx = {}) {
+  if (itemName === 'ink_sac') return require('./clay').huntInk(bot, n, ctx) // (in the water: its own way)
   const re = craft().HUNT[itemName] || FOOD_ANIMALS
+  if (/^(leather|beef)$/.test(itemName) && herdHold(bot)) { log('food', `no hunt for ${itemName}: the wild cows are for the pen's herd`); return false }
   const target = inv.count(bot, itemName) + n
   let empty = 0
   let wentTo = null // (the remembered herd walked to - forgotten if it is not there)
@@ -163,10 +181,10 @@ async function huntFor (bot, itemName, n, ctx = {}) {
       // (forgotten only when none of the kind is there at all: a lone one spared by the last-two rule is still a herd)
       if (wentTo && world.dist2(wentTo, bot.entity.position) < 16 && !list.length) { forgetAt(re, wentTo); log('food', `no animals where they were seen at ${wentTo.x},${wentTo.z} - forgotten`) }
       wentTo = null
-      if (++empty > 4) { log('food', `no ${re} to hunt nearby`); mem.set('lastHuntEmpty', Date.now()); return false }
+      if (++empty > 4) { log('food', `no ${re} to hunt nearby`); { const p = bot.entity.position; mem.set('lastHuntEmpty', { t: Date.now(), x: Math.round(p.x), z: Math.round(p.z) }) } return false }
       // a remembered herd is only worth the walk if it is near home (or near us when homeless)
-      const anchor = mem.get().home || bot.entity.position
-      const kinds = Object.keys(mem.get().mobs || {}).filter(k => re.test(k))
+      const anchor = mem.get().home && world.dist2(mem.get().home, bot.entity.position) < HUNTED_R ? mem.get().home : bot.entity.position // (a day's walk from home: near us, as when homeless)
+      const kinds = Object.keys(mem.get().mobs || {}).filter(k => re.test(k) && !(k === 'cow' && herdHold(bot)))
       const reach = bot.food <= 10 ? 260 : 160 // real hunger justifies a longer walk
       const known = kinds.flatMap(k => mem.get().mobs[k]).filter(p => world.dist2(p, anchor) < reach && world.dist2(p, bot.entity.position) > 40) // (a walk away - the walk below asks it: a near herd spot picked first and never walked hid the farther ones; the wool trip's F46-1)
         .sort((a, b) => world.dist2(a, bot.entity.position) - world.dist2(b, bot.entity.position))[0]
@@ -277,7 +295,7 @@ async function woolFor (bot, n, ctx = {}, colour = 'white') {
       const anchor = mem.get().home || bot.entity.position
       // (a wool trip goes as far as a day trip's flocks, WOOL_TRIP_REACH: the 200 of the lure left the nearest flock, 230b out,
       //  off the list; the trip's own fit (day, hp) and the day's stop hold the walk)
-      const known = (mem.get().mobs || {}).sheep ? mem.get().mobs.sheep.filter(p => world.dist2(p, anchor) < WOOL_TRIP_REACH && world.dist2(p, bot.entity.position) > 40 /* (a walk away - the walk below asks it: a near spot picked first and never walked hid every flock past it; audit F46-1) */ && !shornSeen.some(q => world.dist2(p, q) < 16) && !walked.some(q => world.dist2(p, q) < 16) && surfaceSpot(p) && world.walkTicks(bot.entity.position, p) + world.walkTicks(p, anchor) + world.HOME_MARGIN < world.ticksUntilNight(bot)) /* (and a walk that fits the daylight left: there and home again; audit) */.sort((a, b) => world.dist2(a, bot.entity.position) - world.dist2(b, bot.entity.position))[0] : null
+      const known = (mem.get().mobs || {}).sheep ? mem.get().mobs.sheep.filter(p => world.dist2(p, anchor) < WOOL_TRIP_REACH && world.dist2(p, bot.entity.position) > 40 /* (a walk away - the walk below asks it: a near spot picked first and never walked hid every flock past it; audit F46-1) */ && !shornSeen.some(q => world.dist2(p, q) < 16) && !walked.some(q => world.dist2(p, q) < 16) && surfaceSpot(p) && world.walkTicks(bot.entity.position, p) + world.walkTicks(p, anchor) + world.homeMargin(world.walkTicks(p, anchor)) < world.ticksUntilNight(bot)) /* (and a walk that fits the daylight left: there and home again; audit) */.sort((a, b) => world.dist2(a, bot.entity.position) - world.dist2(b, bot.entity.position))[0] : null
       const fit = bot.health >= 12 && world.phase(bot) === 'day'
       if (!fit) { log('food', `no sheep in sight and not fit to go looking (hp ${Math.round(bot.health)})`); return false }
       const woollyFar = e => { const w = sheepWool(bot, e); return !(w && w.sheared) && !seen.includes(e) && onTop(e) }
@@ -429,6 +447,7 @@ async function harvestCrops (bot, ctx = {}) {
 
 // Get the pack to a comfortable food buffer: bank -> cook raw -> hunt+cook.
 const RAW_BANK = ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'cod', 'salmon', 'potato']
+const MEAL = 20 // (food points in the pack that are enough: no hunt for more, no standing by the furnace)
 async function stockFood (bot, { targetPoints = 40, ctx = {} } = {}) {
   if (inv.foodPoints(bot) >= targetPoints) return true
   // 0) THE BANK FIRST, wherever we stand: food in the chests (cooked, wheat for bread, meat to cook) is home's - walked to
@@ -439,7 +458,7 @@ async function stockFood (bot, { targetPoints = 40, ctx = {} } = {}) {
     const banked = COOKED.reduce((s, n) => s + base().bankCount(n) * 5, 0) + Math.floor(base().bankCount('wheat') / 3) * 5 + RAW_BANK.reduce((s, n) => s + base().bankCount(n) * 5, 0)
     const home = mem.get().home
     const d = home ? world.dist2(home, bot.entity.position) : Infinity
-    if (banked >= 10 && d > 48 && d < 600) {
+    if (banked >= 10 && d > 48 && d < base().BANK_HOME) {
       log('food', `${banked} food pts in the bank at home, ${Math.round(d)}b off - home for it first`)
       await base().goHome(bot, { shouldStop: ctx.shouldStop }).catch(() => null)
     }
@@ -474,23 +493,23 @@ async function stockFood (bot, { targetPoints = 40, ctx = {} } = {}) {
     if (inv.foodPoints(bot) + inv.rawFoodCount(bot) * 6 >= targetPoints) break
     if (base().bankCount(n) > 0) await base().withdraw(bot, n, 16).catch(() => 0)
   }
-  if (inv.rawFoodCount(bot) > 0) await cookAll(bot, ctx)
+  if (inv.rawFoodCount(bot) > 0) await cookAll(bot, Object.assign({}, ctx, { enough: targetPoints }))
   if (inv.foodPoints(bot) >= targetPoints) return true
   // 2b) ripe crops near home - no animals needed
   await harvestCrops(bot, ctx).catch(e => log('food', 'harvest threw: ' + e.message))
-  if (inv.foodPoints(bot) >= Math.min(targetPoints, 20)) return true
+  if (inv.foodPoints(bot) >= Math.min(targetPoints, MEAL)) return true
   // 3) hunt - unless the last hunt found nothing: then fish first (a hunted-out area stays empty)
   const before = inv.rawFoodCount(bot)
   const want = Math.ceil((targetPoints - inv.foodPoints(bot)) / 7)
   const canFishNow = inv.has(bot, 'fishing_rod') || base().bankCount('fishing_rod') > 0 || inv.count(bot, 'string') + base().bankCount('string') >= 2
-  if (canFishNow && Date.now() - (mem.get().lastHuntEmpty || 0) < 30 * 60000) {
+  if (canFishNow && huntedOut(bot, 30 * 60000)) {
     await fishFor(bot, Math.min(want, 8), ctx).catch(e => log('food', 'fishing threw: ' + e.message))
-    if (inv.rawFoodCount(bot) > 0) await cookAll(bot, ctx)
-    if (inv.foodPoints(bot) + inv.rawFoodCount(bot) * 5 >= 12) return inv.foodPoints(bot) >= Math.min(targetPoints, 20)
+    if (inv.rawFoodCount(bot) > 0) await cookAll(bot, Object.assign({}, ctx, { enough: targetPoints }))
+    if (inv.foodPoints(bot) + inv.rawFoodCount(bot) * 5 >= 12) return inv.foodPoints(bot) >= Math.min(targetPoints, MEAL)
   }
-  for (const item of ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit']) {
+  for (const item of GAME) {
     const re = craft().HUNT[item]
-    if (!animals(bot, re, 40).length) continue
+    if (!animals(bot, re, GAME_R).length) continue
     await huntFor(bot, item, Math.min(want, 6), ctx)
     if (inv.rawFoodCount(bot) >= want) break
   }
@@ -503,23 +522,36 @@ async function stockFood (bot, { targetPoints = 40, ctx = {} } = {}) {
     const fit = bot.health > reflex.hurtLine() && !!inv.bestWeapon(bot) && world.phase(bot) === 'day' && world.tod(bot) < 9000
     // a roam that found nothing an hour ago will find nothing now (animals here do not come back): a whole
     // day went on 300 blocks of empty exploring - the farm is the food
-    const huntedOut = Date.now() - (mem.get().lastHuntEmpty || 0) < 60 * 60000
-    if (inv.rawFoodCount(bot) === before && fit && !huntedOut) await huntFor(bot, 'beef', Math.min(want, 4), ctx).catch(() => false)
-    else if (inv.rawFoodCount(bot) === before) log('food', `not roaming for animals (hp ${Math.round(bot.health)}, ${inv.bestWeapon(bot) ? 'armed' : 'unarmed'}, tod ${world.tod(bot)})`)
+    const empty = huntedOut(bot, 60 * 60000)
+    if (inv.rawFoodCount(bot) === before && fit && !empty) await huntFor(bot, 'beef', Math.min(want, 4), ctx).catch(() => false)
+    else if (inv.rawFoodCount(bot) === before) log('food', `not roaming for animals (hp ${Math.round(bot.health)}, ${inv.bestWeapon(bot) ? 'armed' : 'unarmed'}, tod ${world.tod(bot)}${empty ? ', the last hunt here found nothing' : ''})`)
   }
-  if (inv.rawFoodCount(bot) > 0) await cookAll(bot, ctx)
-  return inv.foodPoints(bot) >= Math.min(targetPoints, 20)
+  if (inv.rawFoodCount(bot) > 0) await cookAll(bot, Object.assign({}, ctx, { enough: targetPoints }))
+  return inv.foodPoints(bot) >= Math.min(targetPoints, MEAL)
 }
 
+// (WAITED FOR ONLY BY A HUNGRY BODY: with a meal's worth in the pack - stockFood's own "enough" - the meat goes into the furnaces and the
+//  round's collecting brings it out. The herd's meat was stood by for 64, 49 and 44s of three building days, food 15 to 20, 2026-12-23.
+//  Who cooks towards a store waits up to it (ctx.enough, stockFood's own target): a far trip packing 60 points was told "done" at 20 with its
+//  meat in the furnaces, and asked again at once. And fed, only coal and the build's spare wood burn for it, and what they do not cover stays
+//  raw, in the pack or the chest, till a meal is wanted: no wait and no tree felled for it; audit)
 async function cookAll (bot, ctx = {}) {
+  const done = new Set()
   for (const it of inv.items(bot)) {
     const cooked = inv.COOKED_OF[it.name]
-    if (!cooked) continue
+    if (!cooked || done.has(it.name)) continue
+    done.add(it.name)
+    if (inv.foodPoints(bot) >= (ctx.enough || MEAL)) {
+      const n = inv.count(bot, it.name)
+      const k = await smelt().pickFuel(bot, n, { noGather: true }) ? await smelt().loadFurnaces(bot, it.name, n, { shouldStop: ctx.shouldStop }) : 0
+      if (k < n) log('food', `${n - k} ${it.name} left raw - fed, and no spare fuel or furnace for it now`)
+      continue
+    }
     const n = inv.count(bot, it.name)
-    if (n <= 0) continue
+    if (n <= 0 || (ctx.shouldStop && ctx.shouldStop())) continue
     const ok = await smelt().smeltItem(bot, cooked, n, Object.assign({}, ctx, { noWithdraw: true }))
     log('food', `cooked ${n} ${it.name} -> ${ok ? 'ok' : 'partly'}`)
   }
 }
 
-module.exports = { WOOL_REACH, install, noteMob, surfaceSpot, huntFor, woolFor, sheepWool, isBaby, stockFood, cookAll, animals, killAnimal, huntable, fishFor, harvestCrops, FOOD_ANIMALS }
+module.exports = { WOOL_REACH, prey, huntedOut, install, noteMob, surfaceSpot, huntFor, woolFor, sheepWool, isBaby, stockFood, cookAll, animals, killAnimal, huntable, fishFor, harvestCrops, FOOD_ANIMALS }

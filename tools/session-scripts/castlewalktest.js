@@ -47,7 +47,7 @@ const doorIds = new Set(registry.blocksArray.filter(b => /_door$/.test(b.name) &
 const gb0 = mv.getBlock.bind(mv)
 mv.getBlock = (pos, dx, dy, dz) => {
   const b = gb0(pos, dx, dy, dz)
-  if (b && (doorIds.has(b.type) || (b.physical && world.isOpenTrapdoor(b)))) { b.safe = true; b.physical = false; b.replaceable = false; b.height = pos.y + dy }
+  if (b && (doorIds.has(b.type) || (b.physical && world.isOpenTrapdoor(b)) || (b.openable && b.shapes && !b.shapes.length))) { b.safe = true; b.physical = false; b.replaceable = false; b.height = pos.y + dy }
   return b
 }
 const edgeShut = (x, z, dx, dz, y0, y1) => { for (let y = y0; y <= y1; y++) { const a = world.plateEdge(at(x, y, z)); if (a && a[0] === dx && a[1] === dz) return true; const c = world.plateEdge(at(x + dx, y, z + dz)); if (c && c[0] === -dx && c[1] === -dz) return true } return false }

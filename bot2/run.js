@@ -1,15 +1,14 @@
 'use strict'
-// Supervisor: keeps index.js (the bot + control API + dashboard) running, and
+// Supervisor: keeps main.js (the bot + control API + dashboard) running, and
 // restarts it when it exits - which is how the dashboard's "Save & reconnect"
-// applies new server/account settings (index.js writes config.json, exits, and
+// applies new server/account settings (main.js writes config.json, exits, and
 // we bring it right back up with the new config). Rapid crashes back off so a
 // bad config doesn't spin the CPU. Ctrl+C stops for good.
 //
-// LIVENESS LADDER (REDESIGN §8, layer d): today's react-to-exit is blind to an
-// alive-but-wedged bot (hung loop, frozen body while /health still answers). When
+// LIVENESS: a restart on exit is blind to a process that hangs. When
 // SUPERVISE !== '0' we also poll two out-of-band signals every T.POLL_MS - the
-// heartbeat file index.js writes, and GET /health - feed them to the PURE
-// supervise.decide, and act: nudge = POST stop then recover; kill = child.kill()
+// heartbeat file main.js writes, and GET /health - feed them to the PURE
+// supervise.decide, and act: kill = child.kill()
 // (the EXISTING exit handler then restarts with the existing backoff). SUPERVISE=0
 // creates NO interval and behaves byte-for-byte as before (the require is inert).
 const { spawn } = require('child_process')
@@ -20,13 +19,13 @@ const SUPERVISE = process.env.SUPERVISE !== '0'
 
 let stopping = false
 let quickCrashes = 0
+let authRefusals = 0
 let lastStart = 0
 let child = null
 let st = supervise.freshState(Date.now())
 let killedBySupervisor = false
-let nudgeTimer = null
 
-// ---- probe target: mirror index.js's control-API + heartbeat-file resolution ------
+// ---- probe target: mirror main.js's control-API + heartbeat-file resolution ------
 // (read again at every (re)start, as main.js reads it: a "Save + Reconnect" that moved the control port restarted the body
 //  on the new one while this probe still asked the old - three silent polls, and the supervisor killed a healthy bot)
 let host = '127.0.0.1'
@@ -38,7 +37,7 @@ function readTarget () {
   port = parseInt(process.env.CONTROL_PORT || cfg.controlPort || 3001, 10)
 }
 readTarget()
-const HB_FILE = process.env.HEARTBEAT_FILE || path.join(__dirname, 'heartbeat.json') // IDENTICAL to index.js HEARTBEAT_FILE
+const HB_FILE = process.env.HEARTBEAT_FILE || path.join(__dirname, 'heartbeat.json') // the file main.js writes
 
 function start () {
   lastStart = Date.now()
@@ -54,7 +53,6 @@ function start () {
     env: process.env
   })
   child.on('exit', (code, signal) => {
-    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null }
     // ">= 10 min between kills UNLESS the child exited on its own": a natural exit clears the
     // cooldown so it never delays a legitimate restart; a supervisor kill keeps it.
     if (!killedBySupervisor) st.lastKillAt = 0
@@ -64,6 +62,15 @@ function start () {
     if (code === 78) { console.log('[run] the bot stopped for a reason a restart cannot fix (the FATAL line above) - not restarting'); process.exit(78) }
     const ranMs = Date.now() - lastStart
     if (ranMs < 4000) quickCrashes++; else quickCrashes = 0
+    // (75: the account service refused the login - main.js. Each try is another call to it: 2 min, doubling to 30)
+    if (code === 75) {
+      authRefusals++
+      const wait = Math.min(120000 * 2 ** (authRefusals - 1), 1800000)
+      console.log(`[run] the login was refused by the account service (${authRefusals} in a row); trying again in ${Math.round(wait / 60000)} min`)
+      setTimeout(start, wait)
+      return
+    }
+    authRefusals = 0
     // exit(0) = intentional restart (reconnect) -> come back fast; crashes back off
     const delay = code === 0 && quickCrashes === 0 ? 500 : Math.min(2000 * Math.max(1, quickCrashes), 15000)
     console.log(`[run] bot exited (code ${code}${signal ? ', ' + signal : ''}); restarting in ${delay}ms...`)
@@ -88,20 +95,8 @@ async function pollTick () {
   if (r.action === 'ok' || r.action === 'grace') return
 
   const now = Date.now()
-  const agoSec = (hb && typeof hb.lastProgressAt === 'number') ? Math.round((now - hb.lastProgressAt) / 1000) : null
-  if (r.action === 'nudge') {
-    const entry = { t: now, action: 'nudge', reason: r.why || 'frozen-vitals', activity: hb && hb.activity, pos: hb && hb.pos, lastProgressAgoSec: agoSec }
-    supervise.logIntervention(entry)
-    console.log('[run] SUPERVISOR nudge (frozen-vitals) - stop then recover; last progress ' + agoSec + 's ago')
-    await supervise.postCmd(host, port, 'stop', 'supervisor: frozen-vitals nudge', supervise.T.POST_TIMEOUT_MS)
-    nudgeTimer = setTimeout(() => {
-      nudgeTimer = null
-      supervise.postCmd(host, port, 'recover', 'supervisor: post-stop recover', supervise.T.POST_TIMEOUT_MS)
-    }, supervise.T.NUDGE_WAIT_MS)
-    return
-  }
   if (r.action === 'kill') {
-    supervise.logIntervention({ t: now, action: 'kill', reason: r.why, downPolls: st.downPolls, frozenPolls: st.frozenPolls })
+    supervise.logIntervention({ t: now, action: 'kill', reason: r.why })
     console.log('[run] SUPERVISOR kill (' + r.why + ') - restarting via the exit handler')
     killedBySupervisor = true
     try { child.kill() } catch {}

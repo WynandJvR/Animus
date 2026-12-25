@@ -59,10 +59,19 @@ function start ({ bot, port, host, director, commands, brainSettings, pov, chat 
     const key = `${worldGen}|${j ? j.name + '@' + j.origin.x + ',' + j.origin.z : ''}|${h ? h.x + ',' + h.z : ''}` // (a new job or home is a new count)
     if (cache.key === key) return cache
     let st = null; let hs = null; let shell = false
-    try { st = b.getJob() ? b.cachedStatus(bot) : null } catch {} // (build's own cache: one castle pass for everyone)
+    try { st = b.getJob() ? buildSeen(b.cachedStatus(bot)) : null } catch {} // (build's own cache: one castle pass for everyone)
     try { hs = hut.status(bot); shell = hs ? hut.shellComplete(bot) : false } catch {}
     cache = { key, at: Date.now(), st, hs, shell }
     return cache
+  }
+  // THE COUNT AS LAST SEEN WHOLE: the build is counted off the loaded world, and out of sight of it every cell is unknown - a
+  // castle three quarters up read "0 of 13849 (0%)" from 800 blocks off, to the panel and the brain alike (2026-12-22). A count
+  // with nothing unknown is kept; one with the site out of sight answers with that, and says since when.
+  const buildSeen = st => {
+    const j = require('./build').getJob(); if (!st || !j) return st
+    const at = `${j.name}@${j.origin.x},${j.origin.y},${j.origin.z}`; const seen = mem.get().buildSeen
+    if (!st.unknown) { if (!seen || seen.at !== at || seen.done !== st.done || seen.total !== st.total) mem.set('buildSeen', { at, done: st.done, total: st.total, need: st.need, when: Date.now() }); return st }
+    return seen && seen.at === at && seen.total === st.total && seen.done > st.done ? Object.assign({}, st, { done: seen.done, need: seen.need || st.need, lastSeen: seen.when }) : st
   }
   // the brain's goal: the operator's when one was set from the panel, else what the bot is actually doing - a fixed
   // "Build the castle" had it calling the spawn hub "this trash castle" for the whole trip there (2026-10-03)
@@ -118,7 +127,7 @@ function start ({ bot, port, host, director, commands, brainSettings, pov, chat 
       maneuver: rf ? { label: rf.kind, tier: 'SURVIVE' } : null,
       hold: null,
       goal: bot.pathfinder && bot.pathfinder.goal ? bot.pathfinder.goal.constructor.name : null,
-      hazards: { underground: !world.openSky(bot, p.floored()), onFire: false, inLava: world.inLava(bot), inWater: world.feetInWater(bot), drowning: world.headInWater(bot), onGround: bot.entity.onGround,
+      hazards: { underground: !world.openSky(bot, p.floored()), onFire: world.onFire(bot), inLava: world.inLava(bot), inWater: world.feetInWater(bot), drowning: world.headInWater(bot), onGround: bot.entity.onGround,
         // (a drop that hurts beside the feet: the deploy gate's lip test - a reconnect's resync on a wall top or the rim
         //  slope can put the body over it; audit 2026-09-28)
         lip: (() => { const fy = Math.floor(p.y + 0.01); return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => world.dropAt(bot, Math.floor(p.x) + dx + 0.5, fy, Math.floor(p.z) + dz + 0.5) > world.SAFE_DROP) })() },
@@ -127,7 +136,8 @@ function start ({ bot, port, host, director, commands, brainSettings, pov, chat 
       // real want was 1100 cobblestone (2026-09-27): the numbers it may quote, straight from the builder and the director
       buildProgress: st ? {
         // (done/total: the panel's Build dialog reads them)
-        name: st.name, blocksPlaced: st.done, blocksTotal: st.total, done: st.done, total: st.total, percent: Math.round(1000 * st.done / Math.max(1, st.total)) / 10,
+        name: st.name, blocksPlaced: st.done, blocksTotal: st.total, blocksWrongWayRound: st.wrongWayRound || 0, done: st.done, total: st.total, percent: Math.round(1000 * st.done / Math.max(1, st.total)) / 10,
+        outOfSight: !!st.unknown, countedMinutesAgo: st.lastSeen ? Math.round((Date.now() - st.lastSeen) / 60000) : (st.unknown ? null : 0),
         topStillNeeded: Object.fromEntries(Object.entries(st.need || {}).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([k, v]) => [k.replace(/_/g, ' '), v])),
         materials: director.focus ? director.focus() : null,
         // handwork that stopped because its click did nothing (forage deadWork) - 234 cells waited seven hours on a silent
@@ -241,7 +251,7 @@ function start ({ bot, port, host, director, commands, brainSettings, pov, chat 
         }
         const line = String(j.command || '').trim()
         if (url === '/op/cmd') {
-          try { const out = await commands.handle(line, { source: 'operator' }); log('op', `${line} -> ${String(out).split('\n')[0].slice(0, 200)}`); return send(res, 200, out) } catch (e) { return send(res, 500, 'error: ' + e.message) }
+          try { const out = await commands.handle(line, { source: 'operator' }); if (!/^\s*blocks\b/i.test(line)) log('op', `${line} -> ${String(out).split('\n')[0].slice(0, 200)}`); return send(res, 200, out) } catch (e) { return send(res, 500, 'error: ' + e.message) }
         }
         if (url === '/cmd') {
           // the brain may talk and look; the director drives the body

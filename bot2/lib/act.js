@@ -25,6 +25,9 @@ async function openSettled (bot, block, how = 'openContainer') {
   return bot[how](block)
 }
 
+// THE ARM'S LENGTH, for one who asks from where he stands and digs with noWalk: the asking and the digging by one number. Asked at 4.5 and dug at the default 4.3, whatever lay between was "in reach" and never came down -
+//  a target of the tidy, a felled tree's pillar and its top logs, leaves of a crown (2026-12-25)
+const ARM = 4.5
 function reach (bot, pos, r = 4.3) {
   const eye = bot.entity.position.offset(0, 1.62, 0)
   return eye.distanceTo(new Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)) <= r
@@ -46,9 +49,7 @@ function guarded (bot, b, own) {
 // which inside a reflex is forever). Same protection. True when the block there changed.
 async function digBlock (bot, b, { own = false } = {}) {
   if (!b || guarded(bot, b, own)) return false
-  let acks = null
-  try { await inv.equipFor(bot, b); acks = digAcks(bot); await bot.dig(b, true) } catch { if (acks) acks.stop(); return false }
-  await acks.settle(acksFor(bot, b))
+  try { await inv.equipFor(bot, b); await bot.dig(b, true) } catch { return false } // (bot.dig ends with the server's word: installServerDig)
   const after = world.at(bot, b.position.x, b.position.y, b.position.z)
   return !after || after.name !== b.name
 }
@@ -66,6 +67,7 @@ function digAcks (bot) {
   const stop = () => { c.removeListener('acknowledge_player_digging', on); wake = null }
   return {
     stop,
+    count: () => n,
     async settle (need, ms = 1500) {
       if (n < need) {
         await new Promise(resolve => {
@@ -75,6 +77,52 @@ function digAcks (bot) {
       }
       const ok = n >= need; stop(); return ok
     }
+  }
+}
+// EVERY DIG ENDS WITH THE SERVER'S WORD - bot.dig itself, the pathfinder's digs too. A finish the server finds too early is not refused aloud: it keeps the block, sends
+// nothing but its acknowledgement, and the player's own client then puts back what it had taken out. mineflayer leaves its guess of air: on a stair dug by hand the planner
+// walked into three blocks still standing, was held by the server at each and logged in anew twice, 2026-12-23 22:35. So the guess never reaches the world, and the dig is done
+// when the server's change of the cell comes; acknowledged and nothing said, it is not dug, and the caller hears so
+// (NEVER WRITTEN, not written and taken back: each write is a block change to everything listening - the pathfinder drops its path on one beside it, and with the stone back
+//  in the cell planned the same dig again and began it before the word on the first: 12 digs for 6 blocks; audit)
+const DIG_GRACE = 250 // (the change is sent before the acknowledgement of the same tick; a little over that for one behind it)
+function installServerDig (bot) {
+  let guess = null; const write = bot._updateBlockState; const key = p => `${p.x},${p.y},${p.z}`
+  // (mineflayer's finishDigging is its only caller. Its dig ends on an air block told at the cell: told to that cell's own listeners, the world left as the server has it)
+  bot._updateBlockState = (p, s) => {
+    if (s !== 0) return write(p, s)
+    guess = key(p); bot.emit(`blockUpdate:${p}`, bot.blockAt(p), { type: 0, stateId: 0, name: 'air', position: p })
+  }
+  const orig = bot.dig
+  bot.dig = async (block, ...rest) => {
+    if (!block || !block.position) return orig(block, ...rest)
+    // (GONE ALREADY: the planner's path was made before the block went - air now, nothing for the server to say. Waited on, it read "did not break air" and the path was
+    //  thrown away, 2026-12-23 23:30)
+    { const now = bot.blockAt(block.position); if (/^(air|cave_air|void_air)$/.test((now || block).name)) return }
+    const p = block.position; const gone = n => !!n && n.type !== block.type // (another BLOCK there: a new state of the same one - a leaf's distance - is no break; water let in is)
+    let ms = 0; try { ms = bot.digTime(block) } catch {}
+    const held = bot.heldItem ? bot.heldItem.name : 'nothing'; const need = acksFor(bot, block); const t0 = Date.now()
+    const gap = bot.lastDigTime ? Math.round(performance.now() - bot.lastDigTime) + 'ms' : 'none' // (mineflayer's own mark of the last dig's end)
+    const acks = digAcks(bot); guess = null
+    try { await orig(block, ...rest) } catch (e) { acks.stop(); throw e }
+    if (guess !== key(p)) { acks.stop(); return } // (it ended on the server's own change)
+    guess = null; const t1 = Date.now()
+    let said = gone(bot.blockAt(p)); let wake = null // (gone before our finish: the server let water in, which mineflayer does not end a dig on)
+    const ev = `blockUpdate:${p}`; const on = (o, n) => { if (gone(n)) { said = true; if (wake) wake() } }
+    bot.on(ev, on)
+    const word = t => said ? Promise.resolve() : new Promise(resolve => { const h = setTimeout(resolve, t); wake = () => { clearTimeout(h); resolve() } })
+    try {
+      if (!said) await Promise.race([word(1600), acks.settle(need)])
+      if (!said) await word(DIG_GRACE)
+    } finally {
+      bot.removeListener(ev, on); acks.stop()
+      // (a path dropped while we waited, or by this very failure, left the pathfinder listening for the end of a dig that is over: heard at the NEXT dig's finish, it began
+      //  another before the word on that one. Told once its own callbacks are through; nobody else listens)
+      process.nextTick(() => bot.emit('diggingAborted', block))
+    }
+    if (said) return
+    log('act', `the server did not break ${block.name} at ${move.fmt(p)}: dug ${t1 - t0}ms of ${ms}ms with ${held}, ${acks.count()} of ${need} acknowledged, begun ${gap} after the last dig, from ${bot.entity.position} ground ${bot.entity.onGround}`)
+    throw new Error('the server did not break it')
   }
 }
 // (a start and a finish a tick or more apart: two acknowledgements; an instant break sends both at once - one)
@@ -101,23 +149,30 @@ let lastDigWhy = null
 async function dig (bot, pos, { force = false, own = false, allowZones = [], timeoutMs = 30000, noWalk = false, reachMax = 4.3 } = {}) {
   lastDigWhy = null
   let digErr = null // (what bot.dig last threw: said with the timeout - swallowed, a dig that never broke went unexplained)
+  // (NO PLACE IS NO DIG DONE: handed the block and not where it is, it read no cell, "nothing there", and said true - the campfire under a bee nest was "taken away" and burned on, 2026-12-25)
+  if (!pos || !Number.isFinite(pos.x + pos.y + pos.z)) { lastDigWhy = 'no place given'; log('act', `dig: no place given (${pos && pos.name ? pos.name : typeof pos}) - nothing dug`); return false }
   let b = world.at(bot, pos.x, pos.y, pos.z)
   // "done" means the cell holds nothing breakable. Grass/flowers have no collision box but they ARE
   // blocks: treating them as air made a seed-gathering loop spin on resolved promises and starve the
   // event loop for minutes (keep-alive timeout, 2026-09-14).
   // (liquid only: a waterlogged block - a sea pickle, a wet stair - IS a block; read as water, a wild pickle was "dug"
   //  without a swing, the route died and every reef sighting reopened it, 2026-09-27)
-  const nothing = x => !x || /^(air|cave_air|void_air)$/.test(x.name) || world.isLiquidWater(x) || world.isLavaBlock(x)
+  const nothing = x => /^(air|cave_air|void_air)$/.test(x.name) || world.isLiquidWater(x) || world.isLavaBlock(x)
+  // (A CELL NOT LOADED IS NOT EMPTY: it said "gone" of a block nobody could see, and the caller struck it off its list)
+  const unread = () => { lastDigWhy = 'not loaded'; return false }
+  if (!b) return unread()
   if (nothing(b)) return true
   if (guarded(bot, b, own)) { lastDigWhy = move.inForeign(b.position) ? "someone else's place" : 'a finished cell of the build'; return false } // (logs, rate-limited per cell)
   { const why = digRefusal(bot, b, { force, own, allowZones }); if (why) { lastDigWhy = why; if (why !== 'unbreakable') log('act', `won't dig ${b.name} at ${move.fmt(pos)} - ${why}`); return false } }
   const t0 = Date.now()
   const cancelled = control.token()
-  while (Date.now() - t0 < timeoutMs) {
+  let room = timeoutMs // (the caller's limit is for the tries; the block's own time comes on top, below)
+  while (Date.now() - t0 < room) {
     await new Promise(r => setImmediate(r)) // yield: never spin on resolved promises
     if (cancelled()) { lastDigWhy = 'stopped'; return false }
     await reflex.waitClear()
     b = world.at(bot, pos.x, pos.y, pos.z)
+    if (!b) return unread()
     if (nothing(b)) return true
     if (guarded(bot, b, own)) { lastDigWhy = 'a finished cell of the build'; return false } // (the cell may have been finished while we waited)
     const tm = Date.now()
@@ -149,22 +204,21 @@ async function dig (bot, pos, { force = false, own = false, allowZones = [], tim
     const hold = climbing(bot) && !(bot.controlState && bot.controlState.sneak)
     if (hold) bot.setControlState('sneak', true)
     const td = Date.now()
-    let acks = null
     try {
       await inv.equipFor(bot, b)
       if (hold && !reach(bot, pos, reachMax)) { lastDigWhy = 'slid out of reach on the ladder'; continue } // (the walk again)
-      acks = digAcks(bot)
+      // (A SLOW BLOCK HAS ITS OWN TIME: under an elder guardian's fatigue cobblestone takes 27 s, and one interrupted at the twentieth was never begun again inside a limit of 8)
+      { const ms = bot.digTime ? bot.digTime(b) : 0; if (Number.isFinite(ms)) room = Math.max(room, timeoutMs + ms) }
       await bot.dig(b, true)
-      await acks.settle(acksFor(bot, b))
     } catch (e) {
-      if (acks) acks.stop()
       digErr = e && e.message
       if (reflex.active()) continue
       await sleep(200)
     } finally { if (hold) bot.setControlState('sneak', false) }
     const after = world.at(bot, pos.x, pos.y, pos.z)
     if (Date.now() - tm > 6000) log('act', `slow dig ${b.name} at ${move.fmt(pos)}: walk ${td - tm}ms, dig ${Date.now() - td}ms (holding ${bot.heldItem ? bot.heldItem.name : 'nothing'})`)
-    if (!after || after.name !== b.name) return true
+    if (!after) return unread()
+    if (after.name !== b.name) return true
     // (the server put it back: said, with where the body was - the evidence of why; the loop tries again while time is left)
     if (!digErr) { const me = bot.entity.position; const feet = world.at(bot, Math.floor(me.x), Math.floor(me.y), Math.floor(me.z)); digErr = `the server put it back - dug from ${move.fmt(me)}, ${world.dist3(me.offset(0, 1.62, 0), { x: pos.x + 0.5, y: pos.y + 0.5, z: pos.z + 0.5 }).toFixed(1)}b off, ${grounded(bot) ? 'standing' : 'off the ground'}${feet ? ' in ' + feet.name : ''}`; log('act', `dig ${b.name} at ${move.fmt(pos)}: ${digErr}`) }
   }
@@ -177,7 +231,11 @@ async function dig (bot, pos, { force = false, own = false, allowZones = [], tim
 //  column at a whole-block height read "standing" on the ladder below it and its digs were timed on the ground, five times
 //  too fast for the server, which put the blocks back; 2026-10-07)
 function grounded (bot) {
+  if (bot.vehicle) return false // (seated in a boat the server counts no ground: a dig from it takes five times as long)
   if (bot.entity.onGround) return true
+  // (AT REST on it: a jump comes back through the top of the block it left, 0.024 over it and falling 0.23 a tick, and read "standing" there a tick early. The climb-out's own test asks the
+  //  ground flag right after: false every time, its stop never taken, and the way out of a three-deep hole rose 16 blocks, then 16 more, then 16 more, 2026-12-24 16:08)
+  const vy = bot.entity.velocity ? bot.entity.velocity.y : 0; if (Math.abs(vy) > 0.1) return false
   const p = bot.entity.position
   const under = bot.blockAt(p.offset(0, -0.05, 0))
   return !!(under && under.boundingBox === 'block' && !CLIMB_RE.test(under.name) && p.y - Math.floor(p.y) < 0.05)
@@ -242,7 +300,12 @@ const USE_REF_RE = /chest|furnace|crafting_table|_bed$|_door$|_trapdoor$|_fence_
 //  build.js's LANTERN_RE - keep the two in step; a sea lantern is a full block too)
 const NO_FACE_RE = new RegExp('_carpet$|^flower_pot$|^potted_|' + world.LANTERN_RE.source + '|^ladder$|_button$|^lever$|candle$|^sea_pickle$') // (lanterns: world.LANTERN_RE)
 const NO_REF_RE = new RegExp(USE_REF_RE.source + '|' + NO_FACE_RE.source)
-function refUsable (nb, sneaking = false) { return !!nb && world.isSolid(nb) && !NO_FACE_RE.test(nb.name) && (sneaking || !USE_REF_RE.test(nb.name)) }
+// (A TRAPDOOR AGAINST A LANTERN: it hangs on nothing, only its facing is the clicked side's - and a trapdoor round a lantern on a ledge has no other block to be clicked on. Two of the castle's failed
+//  13 and 14 times, "nothing to place against", 2026-12-24. What needs holding up never goes against one)
+function refUsable (nb, sneaking = false, item = '') { return !!nb && world.isSolid(nb) && (!NO_FACE_RE.test(nb.name) || (/_trapdoor$/.test(item) && world.LANTERN_RE.test(nb.name))) && (sneaking || !USE_REF_RE.test(nb.name)) }
+// A CARPET LIES ON ANYTHING BUT AIR, and what it lies on is clicked on its top: a string (the player's way to float one), a sign. Neither is a solid face, and a carpet over a sign was
+// the castle's last block but four, "none clickable or supportable", 2026-12-24. The one reading: the placing's and build.refOk's. (A sign clicked standing opens: USE_REF_RE holds it, the crouch is made sure of)
+function carpetBed (itemName, off, nb) { return /_carpet$/.test(itemName) && off[0] === 0 && off[1] === -1 && off[2] === 0 && !!nb && (nb.name === 'tripwire' || /_sign$/.test(nb.name)) }
 // What a placing takes the place of (vanilla canBeReplaced): grass tufts, ferns, vines, a single snow layer. A flower is
 // NOT one - the server keeps it and the placing fails.
 const REPLACEABLE_RE = /^(short_grass|tall_grass|fern|large_fern|dead_bush|vine|glow_lichen|seagrass|tall_seagrass|leaf_litter|short_dry_grass|tall_dry_grass|bush|hanging_roots|snow)$/
@@ -349,11 +412,29 @@ function hotInOurCell (bot, pos, itemName) {
   const xs = [fx, Math.floor(p.x - 0.3), Math.floor(p.x + 0.3)]; const zs = [fz, Math.floor(p.z - 0.3), Math.floor(p.z + 0.3)]
   return xs.includes(pos.x) && zs.includes(pos.z) && (pos.y === fy || pos.y === fy + 1 || pos.y === fy - 1)
 }
+// (WHO LAST TOOK SOMETHING IN HAND: the caller of the last equips - a hand that changed between a place's equip and its click is named by
+//  what changed it. Evidence only: dirt in hand 1.1s after stone_bricks was wanted, and nothing in the log says by whom, 2026-12-23)
+const equips = new WeakMap()
+function watchEquips (bot) {
+  if (equips.has(bot) || typeof bot.equip !== 'function') return
+  const last = []; equips.set(bot, last); const orig = bot.equip
+  bot.equip = function (item, dest) {
+    if (!dest || dest === 'hand') { last.push({ t: Date.now(), name: item && item.name, e: new Error() }); if (last.length > 3) last.shift() }
+    return orig.apply(this, arguments)
+  }
+}
+function lastEquips (bot) {
+  return (equips.get(bot) || []).map(q => `${q.name} ${Date.now() - q.t}ms ago by ${String(q.e.stack).split('\n').slice(2, 4).map(l => l.trim().replace(/^at /, '').replace(/\(?[A-Za-z]:.*[\\/]/, '(')).join(' <- ')}`).join('; ') || 'none seen'
+}
 // (the cells a wrong block was said for - once each: evidence)
 const wrongNoted = new Set()
 function key3 (p) { return `${p.x},${p.y},${p.z}` }
-async function place (bot, pos, itemName, { faceHint = null, plans = null, accept = null, allowZones = [], timeoutMs = 20000, sneak = true, tall = false, twin = null, useRefs = false, noWalk = false, fromReflex = false, keepExit = false, spare = [] } = {}) {
+async function place (bot, pos, itemName, { faceHint = null, plans = null, accept = null, allowZones = [], timeoutMs = 20000, sneak = true, tall = false, twin = null, useRefs = false, noWalk = false, tell = false, fromReflex = false, keepExit = false, spare = [], mayWalk = null } = {}) {
   if (fromReflex) noWalk = true
+  watchEquips(bot)
+  // (mayWalk: the caller's word before each walk of ours - no: said by the caller, and the block is not placed)
+  // (tell: the caller wants the word when it is a walk that was not allowed - refused without one, a hole was walked to day after day and nothing said why it stayed open, 2026-12-25)
+  const stay = label => { const no = noWalk || (!!mayWalk && !mayWalk(label)); if (no && tell) log('act', `place ${itemName} at ${move.fmt(pos)}: not from ${move.fmt(bot.entity.position)} without a walk (${label})`); return no }
   if (tall && !twin) twin = [0, 1, 0]
   const target = new Vec3(pos.x, pos.y, pos.z)
   if (hotInOurCell(bot, pos, itemName)) { log('act', `won't place ${itemName} at ${move.fmt(pos)} - it would burn under my own feet`); return false }
@@ -384,12 +465,11 @@ async function place (bot, pos, itemName, { faceHint = null, plans = null, accep
     for (const p of list) {
       const [dx, dy, dz] = p.off
       const nb = bot.blockAt(target.offset(dx, dy, dz))
-      // (a carpet onto the string under it: the string's top is clicked, as a player floats a carpet - build.refOk's one exception)
-      if (refUsable(nb, useRefs && sneak) || (dx === 0 && dy === -1 && dz === 0 && nb && nb.name === 'tripwire' && /_carpet$/.test(itemName))) { ref = nb; face = new Vec3(-dx, -dy, -dz); plan = p; break }
+      if (refUsable(nb, useRefs && sneak, dy === 0 ? itemName : '') || (carpetBed(itemName, p.off, nb) && ((useRefs && sneak) || !USE_REF_RE.test(nb.name)))) { ref = nb; face = new Vec3(-dx, -dy, -dz); plan = p; break }
     }
     if (!ref) { log('act', `place ${itemName} at ${move.fmt(pos)}: nothing solid to place against`); return false }
-    // don't place into our own body - the hitbox, not the cell our feet are counted in: a player at x=527.1 is
-    // also in the cell at x=526, and the server refuses a block there ("the block is still water", 2026-09-22)
+    // don't place into our own body - the hitbox, not the cell our feet are counted in: a player at x=5.1 is
+    // also in the cell at x=4, and the server refuses a block there ("the block is still water", 2026-09-22)
     // nor where a neighbour will GROW into us: a pane/fence/wall beside the new block reaches an arm across its own
     // cell toward it - a pane connected to its new log round the bot and the server pinned it there 10 minutes
     // (2026-09-23). Stand clear of those cells too.
@@ -397,7 +477,7 @@ async function place (bot, pos, itemName, { faceHint = null, plans = null, accep
     const second = twin && target.offset(twin[0], twin[1], twin[2])
     const clash = () => inBody(bot, pos) || (second && inBody(bot, second)) || grows.some(q => inBody(bot, q))
     if (clash()) {
-      if (noWalk) return false
+      if (stay('step aside to place')) return false
       // (STEP ASIDE ONTO A CHOSEN CELL: a stand the world's own rule calls standable - a floor, never a fire, a fence top or
       //  a door - in a column clear of the block's cells, the nearest. The old "anywhere but this cell" goal was met with
       //  the head in the cell, the body went to centre() over a lit campfire's column and burned to death, 2026-10-07)
@@ -418,13 +498,13 @@ async function place (bot, pos, itemName, { faceHint = null, plans = null, accep
     // cathedral wall round its own feet and the bot stood walled into a one-wide shaft, sky four blocks up and nothing
     // to climb on, for twenty minutes (2026-09-25). The bunker, the wall-in, the mine's seal mean to shut us in.
     if (keepExit && sealsUsIn(bot, pos)) {
-      if (noWalk) return false
+      if (stay('out of the pocket')) return false
       const f = bot.entity.position.floored()
       await move.goTo(bot, new goals.GoalInvert(new goals.GoalNear(f.x, f.y, f.z, 1)), { timeoutMs: 6000, dig: false, place: false, label: 'out of the pocket' })
       if (sealsUsIn(bot, pos)) { log('act', `place ${itemName} at ${move.fmt(pos)}: it would wall me in - left for later`); return false }
     }
     if (!reach(bot, pos, 4.4)) {
-      if (noWalk) return false
+      if (stay('reach to place')) return false
       const r = await move.goTo(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 3), { timeoutMs: 20000, allowZones, label: 'reach to place', spare: [itemName].concat(spare || []) }) // (never the item it walks to place as a stepping stone: move.movementsFor - nor what the caller places next, spare)
       if (!r.ok && !reach(bot, pos, 4.8)) { log('act', `place ${itemName} at ${move.fmt(pos)}: could not get within reach (${r.why}) from ${move.fmt(bot.entity.position)}`); return false }
     }
@@ -433,24 +513,39 @@ async function place (bot, pos, itemName, { faceHint = null, plans = null, accep
     { const now = bot.blockAt(target); if (now && clearsFirst(now.name) && reach(bot, target, 4.8)) await digBlock(bot, now).catch(() => false) }
     // sneak:false is a promise the click goes out standing: held against the ledge crouch (reflex.holdNoSneak) - a chest
     // placed on a wall top went out sneaking and never paired with its twin (2026-09-27)
-    const letGo = sneak ? () => {} : reflex.holdNoSneak()
+    const letGo = sneak ? () => {} : reflex.holdNoSneak(); let crouched = false // (the key as it was at the click: let go again by the time it is said)
     try {
       const held = inv.items(bot).find(i => i.name === itemName)
       if (!held) { log('act', `place ${itemName} at ${move.fmt(pos)}: none in the pack at the click - it was there before the walk into reach (${tries} tries so far)`); return false }
       // (in hand already - the next block of a run of the same: no equip round trip; ~0.5s a block went to placing, 2026-10-03)
       if (!bot.heldItem || bot.heldItem.name !== itemName) { const from = held.slot; await bot.equip(held, 'hand'); inv.heldCheck(bot, itemName, from, 'place') }
+      // (THE HAND READ AGAIN AT THE CLICK: the look before it takes ticks, and the server places from the hand as it is then - stone_bricks
+      //  equipped after a walk that had laid dirt went in as dirt, 2026-12-23 03:12. Changed: the next try takes it in hand again)
+      const inHand = () => { const h = bot.heldItem; if (h && h.name === itemName) return true; tries++; lastErr = `the hand changed to ${h ? h.name : 'nothing'} before the click`; log('act', `place ${itemName} at ${move.fmt(pos)}: ${lastErr} (hotbar ${bot.quickBarSlot}) - taking it in hand again; in hand last: ${lastEquips(bot)}`); return false }
       // (and a crouch some other holder pressed is let go too - the hold only stops the guard's own: audit #8)
       bot.setControlState('sneak', !!sneak)
-      if (plan.yaw != null || plan.cy != null || plan.pitch != null) {
+      // (ON A BLOCK THAT IS USED WHEN CLICKED the crouch must be on the wire, not only asked for: a click ahead of it opens the trapdoor it was to build on. Asked AFTER the look, its two
+      //  ticks the look's own: before it, whoever let go of the key during the look had the click go out standing. Not down after a second: no click)
+      const used = sneak && USE_REF_RE.test(ref.name)
+      const down = async () => { if (!used || await sneakDown(bot)) return true; tries++; lastErr = `the crouch would not hold for a click on the ${ref.name}`; return false }
+      if (plan.yaw != null || plan.cy != null || plan.cx != null || plan.pitch != null) {
         // the cursor: the centre of the clicked face, or `cy` up a side face
-        const delta = new Vec3(0.5 + face.x * 0.5, plan.cy != null && face.y === 0 ? plan.cy : 0.5 + face.y * 0.5, 0.5 + face.z * 0.5)
+        // (and `cx`, `cz` on a floor or a ceiling: the side of a door's cell it is clicked on is its hinge's)
+        const delta = new Vec3(plan.cx != null && face.y !== 0 ? plan.cx : 0.5 + face.x * 0.5, plan.cy != null && face.y === 0 ? plan.cy : 0.5 + face.y * 0.5, plan.cz != null && face.y !== 0 ? plan.cz : 0.5 + face.z * 0.5)
         const eye = bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0)
         const d = ref.position.plus(delta).minus(eye)
         const yaw = plan.yaw != null ? plan.yaw : Math.atan2(-d.x, -d.z)
         await bot.look(yaw, plan.pitch != null ? plan.pitch : Math.atan2(d.y, Math.hypot(d.x, d.z)), true)
-        await ticks(bot, 2)
+        if (!used) await ticks(bot, 2)
+        if (!await down() || !inHand()) { await sleep(150); continue } // (whatever took it is still at it: a moment, or the four tries are gone in 0.3s; audit)
+        crouched = !!bot.getControlState('sneak')
         await bot._placeBlockWithOptions(ref, face, { forceLook: 'ignore', delta, swingArm: 'right' })
-      } else await bot.placeBlock(ref, face)
+      } else {
+        await bot.lookAt(ref.position.offset(0.5 + face.x * 0.5, 0.5 + face.y * 0.5, 0.5 + face.z * 0.5))
+        if (!await down() || !inHand()) { await sleep(150); continue } // (whatever took it is still at it: a moment, or the four tries are gone in 0.3s; audit)
+        crouched = !!bot.getControlState('sneak')
+        await bot.placeBlock(ref, face)
+      }
     } catch (e) {
       // placeBlock often times out waiting for the update even when it landed
       lastErr = e.message
@@ -459,16 +554,24 @@ async function place (bot, pos, itemName, { faceHint = null, plans = null, accep
     //  most of a block's placing time; a block that lands late is still caught by the later reads)
     for (let w = 0; w < 7; w++) {
       const after = bot.blockAt(target)
-      if (after && placed(after)) { try { const fg = require('./foreign'); fg.noteOwn(target, after.name); if (twin) { const t2 = target.offset(twin[0], twin[1], twin[2]); const b2 = bot.blockAt(t2); if (b2) fg.noteOwn(t2, b2.name) } } catch {} return true } // (our own hand, both halves of a door or a bed - foreign.noteOwn)
+      if (w === 0 || (after && placed(after))) openedBy(bot, ref, `placing ${itemName}`, crouched)
+      if (after && placed(after)) { try { const fg = require('./foreign'); const hand = require('./hand'); fg.noteOwn(target, after.name); hand.note(bot, target, after.name); if (twin) { const t2 = target.offset(twin[0], twin[1], twin[2]); const b2 = bot.blockAt(t2); if (b2) { fg.noteOwn(t2, b2.name); hand.note(bot, t2, b2.name) } } } catch {} return true } // (our own hand, both halves of a door or a bed - foreign.noteOwn)
       if (w < 6) await sleep(150)
     }
     // (ANOTHER BLOCK WENT IN - the server placed from a hand that is not the one we hold: said with the hotbar, evidence for
     //  which hand the server used. The castle's slab cell took cobblestone, then dirt, the client holding a log, then a
     //  chest, 2026-11-15 04:13; audit hypothesis (d), the held slot out of step with the server's)
-    { const now = bot.blockAt(target); if (now && !placed(now) && !world.isAirish(now) && (!cur || now.name !== cur.name) && !wrongNoted.has(key3(target))) { wrongNoted.add(key3(target)); const hot = []; for (let s = 36; s < 45; s++) { const it = bot.inventory.slots[s]; if (it && it.name === now.name) hot.push(s - 36) } log('act', `place ${itemName} at ${move.fmt(pos)}: the server put ${now.name} there - my hand is hotbar ${bot.quickBarSlot} (${bot.heldItem ? bot.heldItem.name : 'empty'}), ${now.name} is in hotbar ${hot.length ? hot.join(',') : 'none'}`) } }
+    { const now = bot.blockAt(target); if (now && !placed(now) && !world.isAirish(now) && (!cur || now.name !== cur.name) && !wrongNoted.has(key3(target))) { wrongNoted.add(key3(target)); const hot = []; for (let s = 36; s < 45; s++) { const it = bot.inventory.slots[s]; if (it && it.name === now.name) hot.push(s - 36) } log('act', `place ${itemName} at ${move.fmt(pos)}: the server put ${now.name} there - my hand is hotbar ${bot.quickBarSlot} (${bot.heldItem ? bot.heldItem.name : 'empty'}), ${now.name} is in hotbar ${hot.length ? hot.join(',') : 'none'}; in hand last: ${lastEquips(bot)}`) } }
+    // (AND OUT WITH IT, when it came from our own hand into an empty cell: the tries left went out against our own dirt - "the block is
+    //  still dirt", 7s - and the cell was covered over with it in, 2026-12-23. Never the block that carries us; never the item asked for,
+    //  standing another way than `accept` wants - the caller's to judge, and it would go in the same way again; and only with a try left to
+    //  fill the cell: a wrong block in a wall is better than a hole; audit)
+    if (!fromReflex && tries < 3 && Date.now() - t0 < timeoutMs && (!cur || world.isAirish(cur))) { const now = bot.blockAt(target); if (now && !placed(now) && now.name !== itemName && now.boundingBox === 'block' && bot.heldItem && bot.heldItem.name === now.name && !holdsUsUp(bot, pos) && reach(bot, target, 4.5)) await digBlock(bot, now).catch(() => false) }
     tries++
   }
-  log('act', `place ${itemName} at ${move.fmt(pos)} failed after ${tries} tries${lastErr ? ': ' + lastErr : ''}`)
+  // (who stands in the cell: the server refuses a block where a body is, and says no more than "still air")
+  const inIt = Object.values(bot.entities || {}).filter(e => { if (!e || !e.position || e.name === 'item' || e.name === 'experience_orb') return false; const w = (e.width || 0.6) / 2; const p = e.position; return p.x + w > target.x && p.x - w < target.x + 1 && p.z + w > target.z && p.z - w < target.z + 1 && p.y + (e.height || 1) > target.y && p.y < target.y + 1 }).map(e => e === bot.entity ? 'myself' : e.name || e.type || '?')
+  log('act', `place ${itemName} at ${move.fmt(pos)} failed after ${tries} tries${lastErr ? ': ' + lastErr : ''}${inIt.length ? ` - in the cell: ${inIt.slice(0, 4).join(', ')}` : ''}`)
   return false
 }
 
@@ -479,12 +582,17 @@ async function place (bot, pos, itemName, { faceHint = null, plans = null, accep
 // itemName null: the block itself is used, whatever is in hand (a full composter emptied of its bone meal).
 // The one right-click on a block for every caller: a raw activateBlock while the edge guard held sneak was a sneaking
 // click - shears on a pumpkin or a nest and a composter's layer came to "+0" (2026-09-27).
+// A click that opened or shut what it was not meant to (a trapdoor under a pot or a pickle): said, with which click it was
+function openedBy (bot, was, what, crouched) {
+  try { if (!was || !/_trapdoor$|_fence_gate$/.test(was.name)) return; const now = bot.blockAt(was.position); const a = String(was.getProperties().open); const b = now && now.name === was.name ? String(now.getProperties().open) : a
+    if (a !== b) log('act', `${what}: the click turned the ${was.name} at ${move.fmt(was.position)} open=${b} (sneak ${crouched})`) } catch {}
+}
 async function useOn (bot, pos, itemName, { accept, face = 'up', allowZones = [], timeoutMs = 15000, noWalk = false, yaw = null } = {}) {
   if (move.inForeign(pos)) { log('act', `won't use ${itemName} on ${move.fmt(pos)} - someone else's place`); return false } // (their composter, their bee nest: foreign.js)
   const target = new Vec3(pos.x, pos.y, pos.z)
   const t0 = Date.now()
   const cancelled = control.token()
-  let lastErr = null; let tries = 0
+  let lastErr = null; let tries = 0; let how = ''
   while (Date.now() - t0 < timeoutMs && tries < 3) {
     await new Promise(r => setImmediate(r)) // yield: never spin on resolved promises
     if (cancelled()) return false
@@ -504,29 +612,39 @@ async function useOn (bot, pos, itemName, { accept, face = 'up', allowZones = []
     if (!itemName && bot.heldItem && /_bucket$/.test(bot.heldItem.name)) await bot.unequip('hand').catch(() => {})
     // (the hold: the ledge crouch presses sneak again otherwise, between this let-go and the click - reflex.holdNoSneak)
     const letGo = reflex.holdNoSneak()
+    const under = bot.blockAt(target.offset(0, -1, 0)); let crouched = false
     // (an axe with a shield worn: the server reads an unsneaking axe click as the shield's raise and strips nothing -
     //  vanilla AxeItem's blocking-intent rule; 634 dead clicks 2026-09-28. A player shift-clicks, and so do we. Only the
     //  tools the shield takes the click from - inv.shieldTakesClick: the axe, and since 26.3 the hoe and the shovel: a
     //  sneaking click skips the block's own use, which is what shears on a pumpkin and a composter's layer are)
-    const secondary = inv.shieldTakesClick(bot, itemName)
+    const secondary = inv.shieldTakesClick(bot, itemName, b)
+    const wear = () => { const h = bot.heldItem; return h && h.maxDurability ? h.durabilityUsed || 0 : null }; let w0 = null
     try {
       if (held) await bot.equip(held, 'hand')
-      bot.setControlState('sneak', secondary)
+      w0 = wear(); bot.setControlState('sneak', secondary)
       const up = face !== 'down'
       // (`yaw`: the look the use takes its direction from - a fence gate opened turns to it - else straight at the face)
       const aim = target.offset(0.5, up ? 1 : 0, 0.5)
       if (yaw != null) { const e = bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0); const d = aim.minus(e); await bot.look(yaw, Math.atan2(d.y, Math.hypot(d.x, d.z)), true) } else await bot.lookAt(aim, true)
       if (secondary) await sneakDown(bot); else await ticks(bot, 2) // (the look on the wire - and the key down with it)
-      await bot.activateBlock(b, new Vec3(0, up ? 1 : -1, 0), new Vec3(0.5, up ? 1 : 0, 0.5))
+      // (A CAULDRON TAKES THE BUCKET ITSELF - the one block that does: the full-bucket guard took it out of the hand before each click, and no
+      //  cauldron of the castle was ever filled, 2026-12-24. Read again at the click: gone, the bucket would pour on what is there)
+      const click = () => { crouched = !!bot.getControlState('sneak'); const go = () => bot.activateBlock(b, new Vec3(0, up ? 1 : -1, 0), new Vec3(0.5, up ? 1 : 0, 0.5)); if (yaw == null) return go()
+        // (THE LOOK STAYS WHERE IT WAS PUT: activateBlock turns the head to the block's middle before it clicks, so a gate opened to that look and not to `yaw`, 2026-12-25)
+        const look = bot.lookAt; const back = () => { if (bot.lookAt === hold) bot.lookAt = look }; const hold = async () => { back() }; bot.lookAt = hold
+        return Promise.resolve(go()).finally(back) }
+      const isPot = () => { const n = bot.blockAt(target); return !!n && /(^|_)cauldron$/.test(n.name) }
+      if (/^(water|lava|powder_snow)_bucket$/.test(itemName || '') && isPot()) await reflex.pouring(click); else await click()
     } catch (e) { lastErr = e.message } finally { if (secondary) bot.setControlState('sneak', false); letGo() }
     for (let w = 0; w < 6; w++) {
       await sleep(150)
       const after = bot.blockAt(target)
-      if (after && accept(after)) return true
+      if (after && accept(after)) { openedBy(bot, under, `using ${itemName || '(hand)'} on ${after.name}`, crouched); return true }
     }
+    openedBy(bot, under, `using ${itemName || '(hand)'} on ${b.name}, which did not take it`, crouched); how = ` (${face} face, ${crouched ? 'sneaking' : 'standing'}${w0 != null ? `, wear ${w0}>${wear()}` : ''})` // (a click spent on the trapdoor is one the pot or the pickle never got)
     tries++
   }
-  log('act', `use ${itemName || '(hand)'} on the block at ${move.fmt(pos)} failed after ${tries} tries${lastErr ? ': ' + lastErr : ''}`)
+  log('act', `use ${itemName || '(hand)'} on the block at ${move.fmt(pos)} failed after ${tries} tries${lastErr ? ': ' + lastErr : ''}${how}`)
   return false
 }
 
@@ -536,7 +654,7 @@ async function useOn (bot, pos, itemName, { accept, face = 'up', allowZones = []
 // `plans` as place(); `accept` block => bool. Verified by re-read.
 // The eye must be on the cell's side of that face: from behind it the ray meets another face first and the water lands
 // somewhere else - inside the build, on the crops (2026-09-27). A face we stand behind is no plan.
-async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeoutMs = 15000, noWalk = false, asAir = [], probe = false } = {}) {
+async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeoutMs = 15000, noWalk = false, asAir = [], probe = false, into = false } = {}) {
   if (move.inForeign(pos)) { log('act', `won't pour ${itemName} at ${move.fmt(pos)} - someone else's place`); return false }
   const target = new Vec3(pos.x, pos.y, pos.z)
   const t0 = Date.now()
@@ -546,30 +664,53 @@ async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeo
   //  the cell beside it. The hub's well was poured against its own rim walls: each pour waterlogged a wall, the leak fix dug
   //  it out, the next pour did it again - every bucket spent, the well still dry, the walls redone, 2026-10-04)
   const loggable = b => { try { return b && Object.prototype.hasOwnProperty.call(b.getProperties() || {}, 'waterlogged') } catch { return false } }
-  const refs = () => (plans || []).map(p => {
+  // (`into`: the water is for the block that stands in the cell - a trapdoor, a stair drawn wet: the look ends on that block itself, on the middle of one of its boxes, or of a box's top (over a tub's rim the top is all one sees). The bucket is the item's use, not a
+  //  click on the block, so a trapdoor does not swing)
+  const refs = () => into ? (b => b && loggable(b) ? (b.shapes || []).flatMap(s => [(s[1] + s[4]) / 2, s[4] - 0.01].map(y => ({ ref: b, at: target.offset((s[0] + s[3]) / 2, y, (s[2] + s[5]) / 2) }))) : [])(bot.blockAt(target)) : (plans || []).map(p => {
     const nb = bot.blockAt(target.offset(p.off[0], p.off[1], p.off[2]))
     return refUsable(nb) && !loggable(nb) ? { ref: nb, face: new Vec3(-p.off[0], -p.off[1], -p.off[2]) } : null
   }).filter(Boolean)
-  const faceCentre = ({ ref, face }) => ref.position.offset(0.5 + face.x * 0.5, 0.5 + face.y * 0.5, 0.5 + face.z * 0.5)
+  const faceCentre = ({ ref, face, at }) => at || ref.position.offset(0.5 + face.x * 0.5, 0.5 + face.y * 0.5, 0.5 + face.z * 0.5)
   // the eye past the face's plane, on the cell's side
   const eyeAt = p => (p || bot.entity.position).offset(0, bot.entity.eyeHeight || 1.62, 0)
   const faced = (r, eye = eyeAt()) => {
+    if (r.at) return true
     const c = faceCentre(r)
     return (eye.x - c.x) * r.face.x + (eye.y - c.y) * r.face.y + (eye.z - c.z) * r.face.z > 0.05
   }
-  // THE RAY CLEAR to the face: the server's bucket ray stops at the first block it meets - a rim wall between the eye and the
-  // well's floor took the water (waterlogged), twice a morning, every bucket spent and the well still dry, 2026-10-05. The
-  // line from the eye to the face's centre, sampled: through air (or water) only, but the cell itself and the block clicked
-  const clear = (r, eye = eyeAt()) => {
-    const c = faceCentre(r); const d = c.minus(eye); const len = d.norm(); if (len < 0.01) return true
-    const tk = k => k.x + ',' + k.y + ',' + k.z
-    const ok = new Set([tk(target), tk(r.ref.position), ...asAir])
-    for (let t = 0.05; t < len - 0.05; t += 0.05) { // (every 0.05: a corner the line clips is the server's hit; audit)
-      const q = eye.plus(d.scaled(t / len)).floored(); if (ok.has(tk(q))) continue
-      const b = bot.blockAt(q); if (b && !(b.boundingBox === 'empty' || /water/.test(b.name))) return false
+  // THE BUCKET'S RAY, as the server casts it: cell by cell from the eye, 4.5 at most, through air and liquids only - the first block it meets
+  // ends it, grass, a flower and a carpet too - and the water goes into the open cell before that one. { hit, prev }, or null for none in reach.
+  // A rim wall between the eye and the well's floor took the water (waterlogged), twice a morning, every bucket spent and the well
+  // still dry, 2026-10-05; a cane bed's source stood on the bank beside its trench, 2026-12-23 05:51
+  // (every cell of the line, no samples: a corner it clips is the server's hit; audit)
+  // (A THIN BLOCK ENDS IT ONLY WHERE IT STANDS: the server's ray goes by a block's outline. Read as a full cube, the open trapdoor before the
+  //  forge's trough hid it from the room in front, over whose edge it is poured, and the only stands left were two inside that no walk gets to:
+  //  30s a round and no water, 2026-12-24 09:43. Those whose outline is the shape they collide with alone - a fence's, a wall's, a carpet's is
+  //  another - and cleared by a margin: a bucket that touches one fills it)
+  const THIN_RE = /_trapdoor$|_door$|_slab$|_stairs$/; const CLEAR = 0.04
+  const passes = (b, e, far) => /^(air|cave_air|void_air|water|lava|bubble_column)$/.test(b.name) || (THIN_RE.test(b.name) && !!(b.shapes && b.shapes.length) && !reflex.blocksLine(b, e, far, CLEAR))
+  const tk = k => k.x + ',' + k.y + ',' + k.z
+  const ray = (e, d, open = null) => {
+    const len = d.norm(); if (len < 0.01) return null
+    const o = [e.x, e.y, e.z]; const v = [d.x / len, d.y / len, d.z / len]; const c = o.map(Math.floor)
+    const next = v.map((w, i) => w ? ((w > 0 ? c[i] + 1 : c[i]) - o[i]) / w : Infinity); const step = v.map(w => w ? Math.abs(1 / w) : Infinity)
+    let prev = null; let t = 0; const far = e.offset(v[0] * 4.5, v[1] * 4.5, v[2] * 4.5)
+    while (t <= 4.5) {
+      const q = new Vec3(c[0], c[1], c[2]); const b = bot.blockAt(q); if (!b) return null
+      if (!passes(b, e, far) && !(open && open.has(tk(q)))) return { hit: q, prev }
+      prev = q
+      const a = next[0] <= next[1] && next[0] <= next[2] ? 0 : next[1] <= next[2] ? 1 : 2
+      t = next[a]; c[a] += Math.sign(v[a]); next[a] += step[a]
     }
-    return true
+    return null
   }
+  // (a clear line to the face's centre: it ends on that block, out of the cell)
+  const clear = (r, eye = eyeAt()) => { const h = ray(eye, faceCentre(r).minus(eye), new Set(into ? asAir : [tk(target), ...asAir])); return into ? !!h && h.hit.equals(target) : !!h && !!h.prev && h.prev.equals(target) && h.hit.equals(r.ref.position) }
+  // WHERE THE WATER WILL GO, asked as the click is made, along the look as it is now: the line was judged from one place and the bucket
+  // used from another, the body still coming off its walk
+  const lands = () => { const y = bot.entity.yaw; const p = bot.entity.pitch; const h = ray(eyeAt(), new Vec3(-Math.sin(y) * Math.cos(p), Math.sin(p), -Math.cos(y) * Math.cos(p))); return into ? !!h && h.hit.equals(target) : !!h && !!h.prev && h.prev.equals(target) }
+  // (a face whose look did not end in the cell is not asked for again from that stand: the same look ends the same way; audit)
+  const missed = new Set(); const mk = (r, st) => tk(r.at || r.ref.position) + '@' + tk(st)
   // (no clear line from here: a stand near the cell that has one - walked to, nothing dug or placed; none, no pour at all and
   //  the bucket kept)
   // (the eye stands on the floor's own top: a slab's is half a block down; a wall's or a fence's 1.5 is no stand a walk ever
@@ -580,11 +721,11 @@ async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeo
     const me = bot.entity.position.floored(); const out = []
     for (let dx = -4; dx <= 4; dx++) for (let dz = -4; dz <= 4; dz++) for (let dy = -2; dy <= 3; dy++) {
       const st = new Vec3(target.x + dx, target.y + dy, target.z + dz)
-      if (st.equals(target) || !world.standable(bot, st.x, st.y, st.z)) continue
+      if ((!dx && !dz && dy <= 0 && dy > -2) || !world.standable(bot, st.x, st.y, st.z)) continue // (never with the feet or the head in it)
       const top = floorTop(bot.blockAt(st.offset(0, -1, 0))); if (top > 1.01) continue
       const eye = st.offset(0.5, top - 1 + (bot.entity.eyeHeight || 1.62), 0.5)
       if (eye.distanceTo(target.offset(0.5, 0.5, 0.5)) > 4.4) continue
-      if (!refs().some(r => faced(r, eye) && clear(r, eye))) continue
+      if (!refs().some(r => !missed.has(mk(r, st)) && faced(r, eye) && clear(r, eye))) continue
       out.push({ st, d: st.distanceTo(me) })
     }
     return out.sort((a, b) => a.d - b.d).slice(0, 3).map(o => o.st)
@@ -606,9 +747,12 @@ async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeo
       const r = await move.goTo(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 3), { timeoutMs: 20000, allowZones, label: 'reach to pour' })
       if (!r.ok && !reach(bot, pos, 4.8)) return false
     }
-    // (never from inside the cell: the ray starts in it)
-    if (inBody(bot, pos)) { log('act', `pour ${itemName} at ${move.fmt(pos)}: I stand in the cell`); return false }
-    let pick = refs().find(r => faced(r) && clear(r))
+    // (never from inside the cell: the ray starts in it - a step out of it first, to a stand with a clear line. Given up there, a cane bed's
+    //  trench was dug, its water carried 128 blocks and not poured, because the last block dug was the one under the feet, 2026-12-23 05:37)
+    const inside = inBody(bot, pos)
+    if (inside && noWalk) { log('act', `pour ${itemName} at ${move.fmt(pos)}: I stand in the cell`); return false }
+    const pickHere = () => { const st = bot.entity.position.floored(); return refs().find(r => !missed.has(mk(r, st)) && faced(r) && clear(r)) }
+    let pick = inside ? null : pickHere()
     if (!pick) {
       const sts = noWalk ? [] : clearStands()
       if (!sts.length) { log('act', `pour ${itemName} at ${move.fmt(pos)}: no stand near it with a clear line to a face to pour against - the bucket kept`); return false }
@@ -616,7 +760,7 @@ async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeo
         if (cancelled()) return false
         const r = await move.goTo(bot, new goals.GoalBlock(st.x, st.y, st.z), { timeoutMs: 15000, stuckMs: 6000, dig: false, place: false, allowZones, label: 'to a clear line to pour' })
         if (!r.ok) { log('act', `pour ${itemName} at ${move.fmt(pos)}: could not reach the stand ${move.fmt(st)} with a clear line (${r.why})`); continue }
-        pick = refs().find(r2 => faced(r2) && clear(r2))
+        pick = inBody(bot, pos) ? null : pickHere()
         if (pick) break
         log('act', `pour ${itemName} at ${move.fmt(pos)}: at ${move.fmt(st)} and still no clear line`)
       }
@@ -625,17 +769,19 @@ async function pour (bot, pos, itemName, { plans, accept, allowZones = [], timeo
     const held = inv.items(bot).find(i => i.name === itemName)
     if (!held) { log('act', `pour ${itemName} at ${move.fmt(pos)}: the bucket is empty`); return false }
     const letGo = reflex.holdNoSneak() // (no crouch during the use: reflex.holdNoSneak)
+    let off = false
     try {
       await reflex.pouring(async () => { // (the one click a full bucket is for: reflex's guard lets it through)
         await bot.equip(held, 'hand')
         bot.setControlState('sneak', false)
-        await bot.lookAt(faceCentre(pick), true)
-        await ticks(bot, 2)
+        for (let i = 0; i < 10; i++) { await bot.lookAt(faceCentre(pick), true); await ticks(bot, 2); off = !lands(); if (!off) break }
+        if (off) return
         bot.activateItem()
         await sleep(100)
         bot.deactivateItem()
       })
     } catch {} finally { letGo() }
+    if (off) { log('act', `pour ${itemName} at ${move.fmt(pos)}: from ${move.fmt(bot.entity.position)} the look does not end in it - not poured`); missed.add(mk(pick, bot.entity.position.floored())); tries++; continue }
     for (let w = 0; w < 6; w++) {
       await sleep(150)
       const after = bot.blockAt(target)
@@ -662,7 +808,8 @@ async function fill (bot, pos, { allowZones = [], timeoutMs = 12000, noWalk = fa
   const t0 = Date.now()
   const cancelled = control.token()
   let tries = 0
-  const still = w => { try { return !!w && w.name === liquid && Number((w.getProperties() || {}).level || 0) === 0 } catch { return false } }
+  // (a source over magma or soul sand reads bubble_column: a bucket takes that up as the water it is. Not known, thirteen obsidian's water ran on over them, 2026-12-24 13:28)
+  const still = w => { try { return !!w && (w.name === liquid || (liquid === 'water' && w.name === 'bubble_column')) && Number((w.getProperties() || {}).level || 0) === 0 } catch { return false } }
   while (Date.now() - t0 < timeoutMs && tries < 3) {
     await new Promise(r => setImmediate(r)) // yield: never spin on resolved promises
     if (cancelled()) return false
@@ -702,12 +849,42 @@ function droppedItems (bot, radius) {
 // drops we could not reach stay skipped for a while across calls (a log stuck in the leaves was walked
 // at after every single log of a tree)
 const unreachableDrops = new Map() // entity id -> time given up
-async function collectDrops (bot, { radius = 8, maxMs = 15000, only = null } = {}) {
+// WHERE A DROP COMES TO REST: the cell over the first floor below it, or the water's. A block just dug drops from its own height, and
+// the pickup starts before it lands: walked to in the air, the planner climbed to it on dirt - over a cut stalk it dug the stalk's foot
+// and stood the dirt in its place, 2026-12-23 04:28. (No floor within 6, or not loaded: as it is)
+function landingOf (bot, p) {
+  const x = Math.floor(p.x); const z = Math.floor(p.z)
+  for (let y = Math.floor(p.y + 0.01); y > p.y - 7; y--) {
+    const here = world.at(bot, x, y, z); const under = world.at(bot, x, y - 1, z)
+    if (!here || !under) break
+    if (here.boundingBox === 'block' || world.isWaterBlock(here) || world.isLavaBlock(here) || under.boundingBox === 'block') return { x: p.x, y, z: p.z }
+  }
+  return p
+}
+// (A DROP BORN INSIDE A BLOCK - a nest's combs, popped in the nest's own cell - is pushed out of a side and falls: read at once, its landing was the nest's top, the body
+//  climbed up there past the edge the combs had gone over, and three honeycomb lay below until they were gone, 10:23, 11:24 and 11:34 on 2026-12-23. Waited for: out
+//  of the block and still, three seconds at most (the server tells an item's place about once a second; audit). One lying ON a slab or a field is in that cell too, and no lower than its top)
+function inBlock (bot, p) {
+  const b = world.at(bot, p.x, p.y, p.z); if (!b || b.boundingBox !== 'block') return false
+  const x = p.x - Math.floor(p.x); const y = p.y - Math.floor(p.y); const z = p.z - Math.floor(p.z)
+  return (b.shapes || []).some(s => x > s[0] && x < s[3] && z > s[2] && z < s[5] && y >= s[1] && y < s[4] - 0.05)
+}
+async function outOfBlock (bot, d, cancelled) {
+  if (!inBlock(bot, d.position)) return
+  let last = d.position.clone(); let still = 0
+  for (const t = Date.now(); Date.now() - t < 3000 && d.isValid !== false && !cancelled();) {
+    await sleep(100)
+    still = d.position.distanceTo(last) < 0.02 ? still + 1 : 0; last = d.position.clone()
+    if (still >= 3 && !inBlock(bot, d.position)) return
+  }
+}
+// (again: those given up a moment ago as well - the caller has waited for the server's next word of where they lie)
+async function collectDrops (bot, { radius = 8, maxMs = 15000, only = null, again = false, dig = true, place = true } = {}) {
   const t0 = Date.now()
   let picked = 0
-  const tried = new Set()
+  const tried = new Set(); const walks = new Map()
   for (const [id, at] of unreachableDrops) if (Date.now() - at > 120000) unreachableDrops.delete(id)
-  for (const id of unreachableDrops.keys()) tried.add(id)
+  if (!again) for (const id of unreachableDrops.keys()) tried.add(id)
   const cancelled = control.token()
   while (Date.now() - t0 < maxMs && !cancelled()) {
     await new Promise(r => setImmediate(r)) // yield: never spin on resolved promises
@@ -717,17 +894,28 @@ async function collectDrops (bot, { radius = 8, maxMs = 15000, only = null } = {
     drops.sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))
     const d = drops[0]
     tried.add(d.id)
-    const cell = world.at(bot, d.position.x, d.position.y, d.position.z)
+    await outOfBlock(bot, d, cancelled)
+    if (d.isValid === false) continue // (into the pack on its way down)
+    const to = landingOf(bot, d.position)
+    const cell = world.at(bot, to.x, to.y, to.z)
     if (cell && (world.isLavaBlock(cell))) continue
     // a drop floating in deep water is not worth a drowning (it sank there in the old runtime twice)
-    if (cell && world.isWaterBlock(cell) && world.isWaterBlock(world.at(bot, d.position.x, d.position.y - 1, d.position.z))) continue
+    if (cell && world.isWaterBlock(cell) && world.isWaterBlock(world.at(bot, to.x, to.y - 1, to.z))) continue
     const before = inv.items(bot).reduce((s, i) => s + i.count, 0)
-    await move.goTo(bot, new goals.GoalNear(d.position.x, d.position.y, d.position.z, 0.5), { timeoutMs: 8000, stuckMs: 4000, label: 'pickup' })
-    await sleep(250)
-    if (inv.items(bot).reduce((s, i) => s + i.count, 0) > before) picked++
-    else if (d.isValid) unreachableDrops.set(d.id, Date.now())
+    // (on a lit campfire: from beside it, the pack's reach is a block round the body - its own cell is no goal the planner may reach; audit)
+    const w = await move.goTo(bot, new goals.GoalNear(to.x, to.y, to.z, world.hotBlock(cell) ? 1 : 0.5), { timeoutMs: 8000, stuckMs: 4000, label: 'pickup', dig, place })
+    // (there: until it is in the pack, a second at most - a fresh drop cannot be taken for half of one, and called out of reach after a
+    //  quarter it lay there two minutes. Drifted on in the water meanwhile: after it again, three walks a drop; audit)
+    const has = () => inv.items(bot).reduce((s, i) => s + i.count, 0) > before
+    for (const t = Date.now(); Date.now() - t < (w.ok ? 1000 : 250) && d.isValid !== false && !has() && !cancelled();) await sleep(50)
+    if (d.isValid === false) await sleep(50) // (gone from the ground: the pack's word follows)
+    if (has()) picked++
+    else if (d.isValid) {
+      const n = (walks.get(d.id) || 0) + 1; walks.set(d.id, n)
+      if (w.ok && n < 3 && Math.hypot(d.position.x - to.x, d.position.z - to.z) > 1) tried.delete(d.id); else unreachableDrops.set(d.id, Date.now())
+    }
   }
   return picked
 }
 
-module.exports = { centre, sneakDown, skippedDrop: id => unreachableDrops.has(id), SOIL_PLANT_RE, clearsFirst, lastDigWhy: () => lastDigWhy, grounded, settleAfterClose, openSettled, digRefusal, sealsUsIn, holdsUsUp, fallBelow, stepOff, dig, digBlock, place, useOn, pour, fill, collectDrops, droppedItems, reach, inBody, sleep, ticks, refUsable, PLANT_RE, NO_REF_RE, USE_REF_RE, NO_FACE_RE, REPLACEABLE_RE }
+module.exports = { ARM, installServerDig, centre, sneakDown, skippedDrop: id => unreachableDrops.has(id), SOIL_PLANT_RE, clearsFirst, lastDigWhy: () => lastDigWhy, grounded, settleAfterClose, openSettled, digRefusal, sealsUsIn, holdsUsUp, fallBelow, stepOff, dig, digBlock, place, useOn, pour, fill, collectDrops, droppedItems, reach, inBody, sleep, ticks, carpetBed, refUsable, PLANT_RE, NO_REF_RE, USE_REF_RE, NO_FACE_RE, REPLACEABLE_RE }

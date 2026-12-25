@@ -150,9 +150,19 @@ async function accessPlan (w, graph, { reachHas, cells, isTodo, eyeReaches, at =
   }
   const routes = serves.size ? await routesFrom(w, graph, reachHas, [...serves.keys()], { tick }) : new Map()
   const out = new Map() // job cell key -> Set of needy keys
+  // (MET BY THE WALK - and not from inside the hole its own missing floor leaves: one lower counts where the design's thin floor is
+  //  not laid yet or the ground sank, but a body standing IN the floor cell still to do is under the route, not on it. Read as met,
+  //  the green wool before the first step of the castle's stairs was never named: 22 cells of the floors above it "made the way", all
+  //  of them laid opened not one stand, and that one block opens 473 cells and 904 stands, 2026-12-23)
+  const met = k => {
+    if (reachHas(k)) return true
+    const s = parse(k); if (reachHas(`${s.x},${s.y + 1},${s.z}`)) return true
+    if (!reachHas(`${s.x},${s.y - 1},${s.z}`)) return false
+    const fl = w.at(s.x, s.y - 1, s.z); return !isTodo(s.x, s.y - 1, s.z) || (!!fl && THIN_FLOOR_RE.test(fl.name))
+  }
   for (const [t, r] of routes) {
     await tick()
-    let from = -1; for (let i = r.length - 1; i >= 0; i--) if (has(r[i])) { from = i; break }
+    let from = -1; for (let i = r.length - 1; i >= 0; i--) if (met(r[i])) { from = i; break }
     for (const k of r.slice(from + 1)) {
       const s0 = parse(k)
       for (const dy of [-1, 0]) {
@@ -244,5 +254,5 @@ function routeBlockers (graph, d, { reachHas, at, isOurs, isProtected, route: gi
   return { strays, blocked: null }
 }
 // (the design's rules' version: in the cache's hash - a change here recomputes the walk)
-const DESIGN_RULES = 'doors-open-1'
+const DESIGN_RULES = 'head-plate-1'
 module.exports = { DESIGN_RULES, designWorld, designGraph, protectedOf, routeTo, routeFrom, routesFrom, accessPlan, routeBlockers, parse, key }

@@ -305,14 +305,14 @@ function coveredLevel (bot, p, dir, level) {
 }
 
 let broken = 0 // blocks the tunnel has broken - the mine loop's one sign of progress (a step through open cells breaks none)
-async function openCell (bot, p) {
+async function openCell (bot, p, { litter = false } = {}) {
   for (let i = 0; i < 8; i++) {
     const b = world.at(bot, p.x, p.y, p.z)
     if (!b) return false
     if (world.isAirish(b)) return true
     if (world.isWaterBlock(b) || world.isLavaBlock(b)) return false
     if (/^(bedrock|chest|spawner|barrel)$/.test(b.name) || b.hardness < 0) return false
-    if (!world.NATURAL_RE.test(b.name) && !/_planks$|rail|fence|cobweb/.test(b.name)) return false // don't dig through structures
+    if (!world.NATURAL_RE.test(b.name) && !/_planks$|rail|fence|cobweb/.test(b.name) && !(litter && b.name === 'crafting_table' && !(mem.get().tables || []).some(t => t.x === p.x && t.y === p.y && t.z === p.z))) return false // don't dig through structures
     const ok = await act.dig(bot, p, { force: true, timeoutMs: 12000 })
     if (!ok) return false
     broken++
@@ -438,14 +438,24 @@ function mineShouldPause (bot, ctx) {
 //  the bot out of the mine up 100 blocks of stairs for it, 2026-09-29. The task's end sweep only takes tables within 8)
 async function ensurePick (bot) { const ok = await craft().keepTool(bot, 'pickaxe', { noWithdraw: false }); await craft().packUpTables(bot).catch(() => {}); return ok }
 
+// (the stone pickaxe worn out with an iron one left: a new one from the mine's own cobble, the iron one is not for the stone -
+//  inv.workPick. No cobble, sticks or table for it: on with what there is - never a trip up for a table's wood; audit)
+async function keepWorkPick (bot) {
+  if (inv.workPick(bot, null, 4) || inv.count(bot, 'cobblestone') < 3 || inv.count(bot, 'stick') < 2 || !inv.has(bot, 'crafting_table')) return
+  await craft().ensure(bot, 'stone_pickaxe', inv.count(bot, 'stone_pickaxe') + 1, { noWithdraw: true }).catch(() => false)
+  await craft().packUpTables(bot).catch(() => {})
+}
+
 // Keep enough in the pack for the mine: a spare pickaxe's worth of sticks and a table.
 let provisioning = false
 async function provisionForMine (bot, want = Infinity) {
   // never re-entered: a pickaxe that needs cobble that needs a mine that needs provisioning recursed
   // 7500 times in a second (2026-09-15)
   if (provisioning) return
-  provisioning = true
-  try { await provisionInner(bot, want) } finally { provisioning = false }
+  provisioning = true; const cancelled = require('./control').token()
+  // (the table put down for the spare pickaxe comes along - ensurePick's rule: left in the tunnel at y32, the pickaxes wore out on the way up with 264 cobblestone and four
+  //  sticks in the pack, and the climb went by hand at 7.5s a block, 2026-12-23 22:32)
+  try { await provisionInner(bot, want); if (!cancelled()) await craft().packUpTables(bot).catch(() => {}) } finally { provisioning = false }
 }
 async function provisionInner (bot, want = Infinity) {
   // sticks for every pickaxe the trip can wear out: a stone pick is ~131 blocks, and the pack's free room is the most a
@@ -454,15 +464,34 @@ async function provisionInner (bot, want = Infinity) {
   // (the trip's own count when it has one: an emptied pack read as a 2000-block trip - 34 sticks for 95 cobblestone, the
   //  chest's 6 short, and the bot walked 200 blocks out for acacia to make them, into a pillager patrol, 2026-10-03)
   const sticks = Math.min(64, 2 * Math.ceil(Math.min(inv.freeSlots(bot) * 64, want) / 131) + 2)
+  // (DOWN IN THE MINE ALREADY - the diamonds in, the same night goes on for stone: what the pack itself makes, and no errand out for the rest. Two sticks short at y2 it went for a
+  //  log, up all the stairs and out into the night, a creeper at the mouth, 2026-12-24 06:40)
+  if (inOwnMine(bot) && move.isUnderground(bot)) {
+    const make = async (n, k) => { for (let i = 0; i < k && craft().packMakes(bot, n); i++) if (!await craft().craftItem(bot, n, 1, { held: true, noWithdraw: true }).catch(() => false)) break }
+    // (a log in the pack is planks, the build's own wood last: ensure made them so, held makes no step of its own; audit)
+    const sawn = async what => {
+      if (craft().packMakes(bot, what)) return
+      let kept = null; try { kept = require('./materials').reservedSpecies(bot) } catch {}
+      const sp = inv.items(bot).map(i => /^stripped_/.test(i.name) ? null : (i.name.match(/^(.+)_log$/) || [])[1]).filter(Boolean)
+      const w = sp.find(q => !(kept && kept.has(q))) || sp[0]; if (w) await make(w + '_planks', 1)
+    }
+    if (!inv.has(bot, 'crafting_table')) { await sawn('crafting_table'); await make('crafting_table', 1) }
+    for (let i = 0; i < 16 && inv.count(bot, 'stick') < sticks; i++) { const had = inv.count(bot, 'stick'); await sawn('stick'); await make('stick', 1); if (inv.count(bot, 'stick') <= had) break }
+    if (inv.items(bot).filter(i => i.name === 'stone_pickaxe' && inv.durabilityLeft(bot, i) > 20).length < 2) await make('stone_pickaxe', 1)
+    // (never of the last two sticks while there is a torch: they are the next pickaxe, 131 blocks of the night; audit)
+    for (let i = 0; i < 2 && inv.count(bot, 'torch') < 8 && (inv.count(bot, 'stick') > 2 || !inv.has(bot, 'torch')); i++) await make('torch', 1)
+    return
+  }
   if (inv.count(bot, 'stick') < sticks) await craft().ensure(bot, 'stick', sticks).catch(() => {})
   if (!inv.has(bot, 'crafting_table')) await craft().ensure(bot, 'crafting_table', 1).catch(() => {})
   // a spare pickaxe: one wearing out mid-tunnel ends the trip (stone picks last ~130 blocks)
-  const picks = inv.items(bot).filter(i => /_pickaxe$/.test(i.name) && inv.tierOf(i.name) >= 2)
+  // (stone ones: an iron one is no spare for the stone - inv.workPick)
+  const picks = inv.items(bot).filter(i => i.name === 'stone_pickaxe')
   // the spare from the chest first, else one made from banked cobble - withdrawals only, never mining for it
   // (a pickaxe worn out at y30 with no spare meant climbing out through stone by hand at 7.5s a block)
   const b = base()
   if (picks.length < 2 && b.bankCount('stone_pickaxe') > 0) await b.withdraw(bot, 'stone_pickaxe', 1).catch(() => 0)
-  const picks2 = inv.items(bot).filter(i => /_pickaxe$/.test(i.name) && inv.tierOf(i.name) >= 2 && inv.durabilityLeft(bot, i) > 20)
+  const picks2 = inv.items(bot).filter(i => i.name === 'stone_pickaxe' && inv.durabilityLeft(bot, i) > 20)
   if (picks2.length < 2) {
     if (inv.count(bot, 'cobblestone') < 3 && b.bankCount('cobblestone') >= 3) await b.withdraw(bot, 'cobblestone', 3).catch(() => 0)
     if (inv.count(bot, 'cobblestone') >= 3) await craft().ensure(bot, 'stone_pickaxe', inv.count(bot, 'stone_pickaxe') + 1, { noWithdraw: true }).catch(() => {})
@@ -488,13 +517,15 @@ function minePath (m) {
   if (m.cursor) pts.push({ x: m.cursor.x, y: m.cursor.y, z: m.cursor.z, lv: act })
   return pts
 }
-// Are we in our own mine - on its staircase or at its face?
+// Are we in our own mine - on its staircase or at its face? (or in any other level's: the way in and the face are the active level's alone, and from the y15 tunnel with y-57
+// active - or back - it was "not our mine": out over the surface, 100 up and down again, to go on from where it stood; audit)
 function inOwnMine (bot) {
   const m = mem.get().mine
   if (!m || !m.entrance || !bot.entity) return false
   const me = bot.entity.position
-  return minePath(m).some(p => world.dist2(p, me) < 8 && Math.abs(p.y - me.y) < 6)
+  return minePath(m).some(p => world.dist2(p, me) < 8 && Math.abs(p.y - me.y) < 6) || levelsOf(m).some(L => armDist(world.feetPos(bot), L) < IN_LEVEL)
 }
+const IN_LEVEL = 4
 function diedInMine (m) {
   // horizontal distance, a wide berth and a long memory: deaths 20 blocks straight below the tunnel (a ravine
   // under it) did not count in 3D and the bot fell into the same ravine again and again
@@ -503,7 +534,15 @@ function diedInMine (m) {
   // (and only deaths since the mine was begun: one chosen beside an older death was given up on the next trip as "died in
   //  the mine lately" - four new staircases in a morning, no iron, the castle waiting, 2026-10-03. The death keeps a site
   //  from being chosen by chooseEntrance's own rules; it says nothing of a mine dug after it)
-  const recent = (mem.get().deaths || []).filter(d => Date.now() - d.t < 3 * 60 * 60000 && d.cause !== 'void' && d.t > (m.born || 0))
+  // (THE GROUND'S DEATHS ONLY - a fall, the water, lava, suffocation, fire, the unknown: the mine's own cells are the danger
+  //  and a new one is the answer. A mob's is not: caves break into every mine, and a skeleton death 8 over the y15 level threw
+  //  away a 72-step flight and its two levels for a new staircase from the surface, 2026-11-15 23:52 - the mobs are met
+  //  by the reflexes and the mine's lights wherever it is; graves.trapped keeps the bot off the grave's spot)
+  //  (but the SECOND mob death in one spot of it is the place: a spawner the tunnel broke into, a cave mouth on the level that
+  //  keeps feeding skeletons - one is weather, two within 16 the place; audit F96-1)
+  const MOBBY = d => /^(mob|explosion)$/.test(d.cause || '')
+  const inMine = (mem.get().deaths || []).filter(d => Date.now() - d.t < 3 * 60 * 60000 && d.cause !== 'void' && d.t > (m.born || 0))
+  const recent = inMine.filter(d => !MOBBY(d) || inMine.some(o => o !== d && MOBBY(o) && world.dist3(o, d) < 16))
   const hit = minePath(m).filter(p => recent.some(d => world.dist2(p, d) < 16)).map(p => p.lv)
   return hit.length ? Math.min(...hit) : -1
 }
@@ -555,10 +594,209 @@ const underBuild = p => move.underBuild(p) // (move.js: the one rule for the gro
 //  string a night, 2026-10-05; ~7 minutes of tunnel at 3s a block)
 const WEB_R = 192
 function workY (mm) { return mm.stairsDone || mm.level == null ? mm.cursor.y : mm.level }
-async function websAtLevel (bot, mm) {
-  const y = workY(mm)
+// (A SPAWNER'S REACH IS NO PLACE FOR A WEB TRIP: the thick of a shaft's webs hangs round its cave spiders' spawners, and one wakes with a player
+//  within 16. The webs that near stay, and the trip's walks keep out of it: 395 webs and 7 such spawners in the shaft by home, 78 webs clear of
+//  them all, 2026-12-23)
+// (ore and web alike: none within NEST_R - the body works from up to 4 off; audit)
+const NEST_R = 20; const NEST_WALK = 17
+// (ONE SHAFT, ONE TRIP: the nearest web within WEB_R of the face, and with it every web of its shaft - within SHAFT_R of that one. The 192 round the face cut
+//  the shaft in half: 10 webs of its 32. And WEB_DY up or down of the level: four kept the trip off a spawner 30 below, which NEST_R does now)
+const SHAFT_R = 128; const WEB_DY = 8
+// (AND THOSE SEEN BEFORE, OUT OF VIEW FROM HERE: the look from home saw seven, the face lies 190 from the last of them - the webs beside one not loaded would read as clear
+//  of all; audit 319)
+const nestsSeen = new Map()
+async function nestsNear (bot, at, r = WEB_R + SHAFT_R) {
+  for (const b of await world.scanBlocks(bot, /^(trial_)?spawner$/, { maxDistance: r + NEST_R, count: 64, point: at })) nestsSeen.set(nestKey(b.position), { x: b.position.x, y: b.position.y, z: b.position.z, r: NEST_WALK })
+  for (const [k, q] of nestsSeen) { const b = world.at(bot, q.x, q.y, q.z); if (b && !/^(trial_)?spawner$/.test(b.name)) nestsSeen.delete(k) }
+  return [...nestsSeen.values()].filter(q => world.dist3(q, at) <= r + NEST_R).map(q => Object.assign({}, q))
+}
+// (every web of the band round the level, a spawner's too; clearWebs: those a trip may work, `ns` the spawners about)
+async function websRound (bot, at, y, dy = WEB_DY) { return world.scanBlocks(bot, craft().GATHER.string.blocks, { maxDistance: WEB_R + SHAFT_R, count: 2000, point: at, filter: b => Math.abs(b.position.y - y) <= dy && !move.inForeign(b.position) }) }
+function clearWebs (all, at, ns) {
+  const l = all.filter(b => ns.every(q => world.dist3(q, b.position) > NEST_R))
+  let w0 = null; for (const b of l) if (!w0 || world.dist3(b.position, at) < world.dist3(w0.position, at)) w0 = b
+  return w0 && world.dist3(w0.position, at) <= WEB_R ? l.filter(b => world.dist3(b.position, w0.position) <= SHAFT_R) : []
+}
+async function websAtLevel (bot, mm, y = workY(mm), nests = null) {
   const at = new (require('vec3').Vec3)(mm.cursor.x, y, mm.cursor.z)
-  return world.scanBlocks(bot, craft().GATHER.string.blocks, { maxDistance: WEB_R, count: 200, point: at, filter: b => Math.abs(b.position.y - y) <= 4 && !move.inForeign(b.position) })
+  return clearWebs(await websRound(bot, at, y), at, nests || await nestsNear(bot, at))
+}
+// A NEST PUT OUT FROM UNDER IT. The webs clear of the spawners were cut, 119 hung round one of them 110b from home, and the 40 string the looms and candles want had no other
+// source, 2026-12-24. A spawner is one block: a tunnel of our own through whole rock, three under it, begun out of its reach - and the block taken from below. It shuts the hole
+// itself till it breaks, so nothing it woke gets at the body before; what is left then comes down one hole into a tunnel one wide, one at a time, to the blade
+const NEST_IN = NEST_WALK + 2
+// (UP TO IT from a level the mine has reached, or down no further than a web's band - a walk to a place well under us is the planner's own shaft, 37 down into a cave, 2026-10-05; audit: no web's band - the tunnel to it is its own, and the webs are worked from the nest's height after. Held to the band the one by
+// home, y26 with 119 webs, was out of reach of the face at y15 and of every other level dug, 2026-12-24 07:09)
+const NEST_DY = 16
+const inBand = (l, y) => l.filter(b => Math.abs(b.position.y - y) <= WEB_DY)
+// (THE BAND A TRIP WORKS: round the level, else the fullest one above it as far up as a nest may lie. The nest out and the night over, its webs hang at y26 and the mine works
+//  at y15: round the level alone the next look read "no cobwebs left", with 80 of them free; audit 319)
+function webBand (all, at, y, ns) {
+  let best = { y, webs: clearWebs(inBand(all, y), at, ns) }; if (best.webs.length) return best
+  for (let d = 1; d <= NEST_DY; d++) { const webs = clearWebs(inBand(all, y + d), at, ns); if (webs.length > best.webs.length) best = { y: y + d, webs } }
+  return best
+}
+// (THE WAY THAT STANDS OPEN FIRST, nothing dug or placed: from the face at y15 the old tunnel and the shaft lead to within 7 of the way in, 253 steps; audit 319)
+async function openWay (bot, p, r, o) { const d = world.dist3(bot.entity.position, p); return d <= r + 1 ? { ok: true } : move.goTo(bot, new goals.GoalNear(p.x, p.y, p.z, r), Object.assign({ timeoutMs: Math.max(60000, d * 700), stuckMs: 12000, dig: false, place: false, inRock: true }, o)) }
+function spawnerMob (b) { try { const e = b.entity || b.blockEntity; const id = /"id"[^}]*?"(minecraft:[a-z_]+)"/.exec(JSON.stringify((e && (e.SpawnData || (e.value && e.value.SpawnData))) || {})); return id ? id[1].replace('minecraft:', '') : e ? 'unread' : 'no entity' } catch { return 'unread' } }
+const nestKey = s => `${s.x},${s.y},${s.z}`
+// (the way in: NEST_IN blocks straight, rock all round it and none of it loose - the tunnel's own two cells may stand open, dug the night before; the nearest of the four sides)
+function nestWay (bot, s, from, others = []) {
+  const foot = { x: s.x, y: s.y - 3, z: s.z }; const home = mem.get().home; let best = null
+  for (const d of DIRS) {
+    let ok = true
+    for (let i = -1; i <= NEST_IN && ok; i++) {
+      const c = { x: foot.x + d.x * i, y: foot.y, z: foot.z + d.z * i }
+      if (others.some(q => world.dist3(q, c) <= NEST_WALK)) ok = false // (out of every other one's reach all the way: two awake is twice the pack; audit)
+      if ((home && Math.hypot(c.x - home.x, c.z - home.z) < HOME_CLEAR) || underOwnZone(c) || underBuild(c) || move.inForeign(c)) ok = false
+      for (let dy = -1; dy <= 2 && ok; dy++) for (let k = -1; k <= 1 && ok; k++) {
+        const b = world.at(bot, c.x + d.z * k, c.y + dy, c.z + d.x * k)
+        ok = !!b && ((world.isSolid(b) && world.NATURAL_RE.test(b.name) && !world.FALLING_RE.test(b.name)) || (i >= 0 && !k && (dy === 0 || dy === 1) && world.isAirish(b)))
+      }
+    }
+    if (!ok) continue
+    const start = { x: foot.x + d.x * NEST_IN, y: foot.y, z: foot.z + d.z * NEST_IN }; const far = world.dist3(start, from)
+    if (!best || far < best.far) best = { d, foot, start, far }
+  }
+  return best
+}
+// (which one: the most of the webs asked for, then the nearest. Not one that has killed us, nor one tried twice for nothing)
+function nestFor (bot, at, y, nests, all, want = 64) {
+  let best = null; const no = mem.get().nestsNo || {}
+  for (const s of nests) {
+    if (s.y - y > NEST_DY || y - s.y > WEB_DY || world.dist3(s, at) > WEB_R || (no[nestKey(s)] || 0) >= 2 || move.inForeign(s)) continue
+    const b = bot.blockAt(V(s)); if (!b || b.name !== 'spawner' || !/^(cave_)?spider$/.test(spawnerMob(b))) continue
+    if ((mem.get().deaths || []).some(d => d.cause === 'mob' && world.dist3(d, s) < NEST_R)) continue
+    const n = Math.min(want, clearWebs(inBand(all, s.y), at, nests.filter(q => q !== s)).filter(w => world.dist3(w.position, s) <= NEST_R).length); if (!n || (best && n < best.n)) continue
+    const way = nestWay(bot, s, at, nests.filter(q => q !== s)); if (!way) continue
+    if (!best || n > best.n || way.far < best.way.far) best = { s, n, way }
+  }
+  return best
+}
+// (the pack that is fought at the hole: eight at once took it to hp 3 of 20 in the worst of 12 on hard, armour 15, iron sword, six 7 in the worst of 24 - more than that, or a body not whole, and the rock goes back in; audit 316)
+const NEST_PACK = 6
+async function putOutNest (bot, nf, nests, ctx) {
+  const { s, way } = nf; const mouth = world.feetPos(bot); const stop = () => !!(ctx.shouldStop && ctx.shouldStop()); const back = ctx.backStop || ctx.shouldStop
+  const end = () => !!(back && back())
+  const about = () => reflex.hostiles(12).filter(h => /^(cave_)?spider$/.test(h.e.name)).length
+  const shut = async p => { const f = fillerItem(bot); return !!f && !!await act.place(bot, p, f.name, { sneak: false, timeoutMs: 6000 }).catch(() => false) }
+  // (the poison wears off and the food mends it in here, rock all round: a walk of 150 begun at hp 5 meets the next mob with it; audit)
+  const mend = async () => { for (const t = Date.now(); Date.now() - t < 90000 && !end() && bot.health < 18 && bot.food >= 18;) { await reflex.waitClear(); await move.sleep(1000) } }
+  // (out by the way in, its plug dug; then the open way; then as it can)
+  const goBack = async () => {
+    const o = { label: 'back from the nest', keepOut: nests.filter(q => q !== s), shouldStop: back }; const go = (p, ms, r = 1) => move.goTo(bot, new goals.GoalNear(p.x, p.y, p.z, r), Object.assign({ timeoutMs: ms, stuckMs: 12000, spare: ['string'], inRock: true }, o)).catch(() => null)
+    if (!end() && shutIn) await go(way.start, 60000)
+    if (end()) return
+    const w = await openWay(bot, mouth, 1, o).catch(() => null); if (!(w && w.ok) && !end()) await go(mouth, Math.max(120000, way.far * 3000))
+  }
+  let shutIn = false; let nearer = false // (nearer: this night's walk brought us on, its tunnel stands for the next)
+  const isUp = () => { const b = world.at(bot, s.x, s.y, s.z); return !b || b.name === 'spawner' }
+  const inside = async () => {
+    const o = { keepOut: nests, shouldStop: ctx.shouldStop, stopOnWay: true }; const from = world.dist3(bot.entity.position, way.start)
+    await openWay(bot, way.start, 8, Object.assign({ label: 'by the open way to the nest' }, o)).catch(() => null)
+    if (stop()) return 'stopped'
+    const r = await move.goTo(bot, new goals.GoalBlock(way.start.x, way.start.y, way.start.z), { timeoutMs: Math.max(120000, way.far * 3000), stuckMs: 15000, label: 'to the rock beside the nest', inRock: true, keepOut: nests, shouldStop: ctx.shouldStop, stopOnWay: true })
+    if (!r.ok) { nearer = world.dist3(bot.entity.position, way.start) < from - 16; return `the walk there failed (${r.why})` }
+    if (!await ensurePick(bot)) return 'no pickaxe'
+    // (whole before going in: still out of its reach here, the food does it)
+    while (bot.health < 18 && bot.food >= 18 && !stop()) await move.sleep(1000)
+    for (let i = NEST_IN - 1; i >= 0; i--) {
+      await reflex.waitClear(); if (stop()) return 'stopped'
+      const c = { x: way.foot.x + way.d.x * i, y: way.foot.y, z: way.foot.z + way.d.z * i }; const cells = [{ x: c.x, y: c.y + 1, z: c.z }, c]
+      const f = cells.map(q => fluidAround(bot, q)).find(Boolean); if (f) return `${f} beside the tunnel at ${move.fmt(c)}`
+      for (const q of cells) if (!await openCell(bot, q)) return `${move.fmt(q)} would not open`
+      if (!await ensureFloor(bot, c) || !await stepInto(bot, c)) return `no step to ${move.fmt(c)}`
+      // (SHUT BEHIND US, out of its reach yet: the walk here came through whatever lay open, and what the spawner wakes must have one way to the body, not two; audit)
+      if (i === NEST_IN - 1) for (const q of [{ x: way.start.x, y: way.start.y + 1, z: way.start.z }, way.start]) if (!await shut(q)) return `the way in would not shut behind me at ${move.fmt(q)}`
+      shutIn = true
+    }
+    if (stop() || bot.health < 16) return 'stopped'
+    if (!await openCell(bot, { x: s.x, y: s.y - 1, z: s.z })) return 'the rock under it would not open'
+    if (!await act.dig(bot, s, { force: true, noWalk: true, timeoutMs: 15000 }) || isUp()) return `it would not break (${act.lastDigWhy() || 'no reason given'})`
+    return null
+  }
+  log('mine', `a spider spawner at ${move.fmt(s)} holds ${nf.n} cobwebs: putting it out from under it - the tunnel from ${move.fmt(way.start)}, ${Math.round(way.far)}b off (hp ${Math.round(bot.health)})`)
+  const t0 = Date.now(); const why = await inside()
+  if (why && isUp()) {
+    log('mine', `the spawner at ${move.fmt(s)} still stands after ${Math.round((Date.now() - t0) / 1000)}s: ${why} (hp ${Math.round(bot.health)})`)
+    if (why !== 'stopped' && !stop() && !nearer) mem.update(m => { m.nestsNo = Object.assign({}, m.nestsNo, { [nestKey(s)]: ((m.nestsNo || {})[nestKey(s)] || 0) + 1 }) })
+    await mend(); await goBack()
+    return false
+  }
+  log('mine', `the spawner at ${move.fmt(s)} is out after ${Math.round((Date.now() - t0) / 1000)}s (hp ${Math.round(bot.health)})`)
+  const hole = { x: s.x, y: s.y - 1, z: s.z }; const n = about()
+  if ((n > NEST_PACK || (n && bot.health < 14)) && await shut(hole)) {
+    log('mine', `${n} spiders over the hole (hp ${Math.round(bot.health)}) - the rock put back, its webs are for another night`)
+    await mend(); await goBack(); return false
+  }
+  // (what it had woken: a step back from the hole, and they come down it to the blade. The trip's own hurt line is no stop here: the body is in the one place they come at it singly)
+  await stepInto(bot, { x: way.foot.x + way.d.x, y: way.foot.y, z: way.foot.z + way.d.z }).catch(() => false)
+  for (const t = Date.now(); Date.now() - t < 30000 && !end() && about();) { await reflex.waitClear(); await move.sleep(500) }
+  const left = about(); if ((left || bot.health < 18) && !end()) await shut(hole)
+  await mend(); log('mine', `the nest is quiet: ${n} spiders over it, ${left} left about (hp ${Math.round(bot.health)})`)
+  if (stop()) { await goBack(); return false }
+  return true
+}
+// WHERE THE MINE STANDS BY THE WEBS: the level whose stairs REACHED a depth with webs, the most first - by the depth reached, never the one it is dug
+// for. The flight for y15 stood at y33 among them while the trip looked at y15 and y1, "no cobwebs", 2026-12-23. null: none of them - as before,
+// the planned level's. The mine's own record stays as it is: the flight goes on down for the ore it was dug for
+async function webLevel (bot, m) {
+  let best = null; let bestNest = null
+  const Ls = levelsOf(m)
+  for (let i = 0; i < Ls.length; i++) {
+    const A = Ls[i]; if (!A.cursor || (!A.stairsDone && A.stairTop && A.cursor.y >= A.stairTop.y && i > 0)) continue // (a flight not begun: its first cell is rock)
+    const home = mem.get().home; if (home && A.cursor.y > home.y - 20) continue // (still by the surface: no tunnel from there)
+    const at = V({ x: A.cursor.x, y: A.cursor.y, z: A.cursor.z }); const ns = await nestsNear(bot, at); const all = await websRound(bot, at, at.y, NEST_DY + WEB_DY)
+    const wb = webBand(all, at, at.y, ns); const n = wb.webs.length
+    if (n && (!best || n > best.n)) best = { i, y: A.cursor.y, n, at: wb.y }
+    // (none clear of the spawners: those a nest put out would free)
+    if (!best) { const nf = nestFor(bot, at, at.y, ns, all); if (nf && (!bestNest || nf.n > bestNest.n)) bestNest = { i, y: A.cursor.y, n: nf.n, nest: nf.s } }
+  }
+  return best || bestNest
+}
+let websSeen = 0; let websPlan = null // (websPlan: at the level still to be dug, none being at one reached; null: not looked)
+async function lookForWebs (bot) { const m = mem.get().mine; let w = null; try { w = m && m.entrance ? await webLevel(bot, m) : null } catch (e) { log('mine', 'the look for webs threw: ' + e.message) } if (!!w !== websSeen > 0) log('mine', w ? w.nest ? `${w.n} cobwebs round the spider spawner at ${move.fmt(w.nest)}, by the mine's level at y${w.y} - it is to be put out first` : `${w.n} cobwebs clear of any spawner round y${w.at}, by the mine's level at y${w.y}` : 'no cobwebs left at a level the mine has reached'); websSeen = w ? w.n : 0; try { websPlan = w || !(m && m.entrance) ? null : (await websAtLevel(bot, m)).length } catch { websPlan = null } return websSeen }
+// (no web at any level: the trip for string is refused at the mine's door, mineFor's own look)
+function websNone () { return !websSeen && websPlan === 0 }
+function websDue () { return websSeen }
+// ORE LIES IN ROCK: three of its six sides solid at least (unknown is rock). A block of a kind with a side or two held is a
+// pillar's or a bridge's - our own filler left standing, or an old one's: the andesite trip towered 24 up from the hillside,
+// on andesite, to four loose blocks of it at y143, stood on top 2 minutes and came down with nothing, 2026-12-22 21:05-21:08
+function inRock (bot, p) {
+  let n = 0
+  for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) { const b = world.at(bot, p.x + dx, p.y + dy, p.z + dz); if ((!b || world.isSolid(b)) && ++n >= 3) return true }
+  return false
+}
+// ALL THE WEBS THE HAND REACHES, THEN THE STRING: one cut, its string gone after through the webs round it - and a web is a wall to every walk. Two such walks given up from one cell and
+// the body "stuck there walk after walk" climbed 16 straight up, out of a shaft with 126 of them, home with 2 string of 18, 2026-12-24 10:12. Cut from where I stand, the nearest first,
+// they open the floor the string lies on; what lies behind one still hanging waits for the next stand
+async function cutWebs (bot, webs, n, stop) {
+  let cut = 0; const eyeNow = () => bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0); const rest = webs.slice()
+  // (THE NEAREST IN VIEW, asked anew after each: a cut one opens the next behind it. The server asks the distance alone, but no player cuts a web through rock; audit)
+  while (rest.length && cut < n && !(stop && stop()) && inv.bestTool(bot, 'sword')) {
+    await reflex.waitClear()
+    const eye = eyeNow(); const far = w => eye.distanceTo(w.position.offset(0.5, 0.5, 0.5))
+    const w = rest.filter(q => { const b = bot.blockAt(q.position); return !!b && b.name === 'cobweb' && act.reach(bot, q.position, 4.3) && !move.inZone(q.position) && webInView(bot, q.position, eye) }).sort((a, b) => far(a) - far(b))[0]
+    if (!w) break
+    rest.splice(rest.indexOf(w), 1)
+    if (await act.dig(bot, w.position, { timeoutMs: 6000, noWalk: true, force: true })) cut++
+  }
+  return cut
+}
+// some face of the web at `p` a line from the eye meets first: its middle or a face's, no solid shape and no other web before it (a web's outline is the whole cell)
+function webInView (bot, p, eye) {
+  const { Vec3 } = require('vec3')
+  for (const [x, y, z] of [[0.5, 0.5, 0.5], [0.05, 0.5, 0.5], [0.95, 0.5, 0.5], [0.5, 0.05, 0.5], [0.5, 0.95, 0.5], [0.5, 0.5, 0.05], [0.5, 0.5, 0.95]]) {
+    const to = new Vec3(p.x + x, p.y + y, p.z + z); const d = to.minus(eye); const n = Math.max(1, Math.ceil(d.norm() / 0.1)); let open = true
+    for (let i = 0; i <= n && open; i++) { const q = eye.plus(d.scaled(i / n)).floored(); if (q.x === p.x && q.y === p.y && q.z === p.z) break; const b = bot.blockAt(q); if (!b || b.name === 'cobweb' || (b.boundingBox === 'block' && reflex.blocksLine(b, eye, to))) open = false }
+    if (open) return true
+  }
+  return false
+}
+function webBetween (bot, to) {
+  const me = bot.entity.position; const d = Math.hypot(to.x - me.x, to.z - me.z); const n = Math.max(1, Math.ceil(d / 0.25))
+  for (let i = 1; i <= n; i++) for (const dy of [0.1, 1.1]) { const b = bot.blockAt(new (require('vec3').Vec3)(me.x + (to.x - me.x) * i / n, Math.min(me.y, to.y) + dy, me.z + (to.z - me.z) * i / n).floored()); if (b && b.name === 'cobweb') return true }
+  return false
 }
 async function takeKnownOre (bot, itemName, target, ctx = {}) {
   const g = craft().GATHER[itemName]
@@ -569,6 +807,7 @@ async function takeKnownOre (bot, itemName, target, ctx = {}) {
   const t0 = Date.now()
   const start = inv.count(bot, itemName)
   const mouth = world.feetPos(bot) // (the stand the trip began from: where it walks back to)
+  const scanAt = inOwnMine(bot) ? new (require('vec3').Vec3)(mouth.x, mouth.y, mouth.z) : home
   // (WEBS lie where a mineshaft runs, rarely within 64 of home: the trip works the cluster nearest the mine's own level -
   //  4 up or down of its face, within 128 of it - never one deep under it, a cave spider's spawner's)
   if (g.web && !ctx.near) {
@@ -576,19 +815,26 @@ async function takeKnownOre (bot, itemName, target, ctx = {}) {
     // (ONLY FROM THE LEVEL, the stairs down: called at a new mine's entrance with the webs found at its planned level, the walk
     //  to them went 150b over the surface and the planner dug straight down at the web - into a cave, a 37-block fall, dead
     //  with 124 items, 2026-10-05. The tunnel is level work from the stairs' foot, never a shaft from the top)
-    if (!mm.stairsDone || Math.abs(Math.floor(bot.entity.position.y) - workY(mm)) > 4) return false
-    const webs = await websAtLevel(bot, mm)
-    if (!webs.length) { log('mine', `no cobwebs within ${WEB_R} of the mine's level at y${workY(mm)} - no string this way`); return false }
-    const at = new (require('vec3').Vec3)(mm.cursor.x, workY(mm), mm.cursor.z)
+    // (ctx.webY: the depth reached - webLevel - is the level then, its flight done or not)
+    let wy = ctx.webY != null ? ctx.webY : workY(mm)
+    if ((ctx.webY == null && !mm.stairsDone) || Math.abs(Math.floor(bot.entity.position.y) - wy) > 4) return false
+    const at = new (require('vec3').Vec3)(mm.cursor.x, wy, mm.cursor.z)
+    let nests = await nestsNear(bot, at); const all = await websRound(bot, at, wy, NEST_DY + WEB_DY)
+    const wb = webBand(all, at, wy, nests); let webs = wb.webs; wy = wb.y
+    if (!webs.length) {
+      const nf = nestFor(bot, at, at.y, nests, all, Math.max(1, target - start))
+      if (nf) { if (!await putOutNest(bot, nf, nests, ctx)) return false; wy = nf.s.y; nests = await nestsNear(bot, at); webs = await websAtLevel(bot, mm, wy, nests) }
+    }
+    if (!webs.length) { log('mine', `no cobwebs within ${WEB_R} of the mine's level at y${wy} - no string this way`); return false }
     const w0 = webs.sort((a, b) => world.dist3(a.position, at) - world.dist3(b.position, at))[0]
     log('mine', `${webs.length} cobweb${webs.length > 1 ? 's' : ''} at the mine's level - the nearest at ${move.fmt(w0.position)}, ${Math.round(world.dist3(w0.position, at))}b from the face`)
     // (EVERY web at the level, nearest first, in one trip - never the 24 round the first: the trip cut one web, found none
     //  within 24 of it and ended with three more 40b along the same shaft, 2026-10-05 (operator: "why didn't it get all
     //  the cobwebs in one go"). The level's band only: the spawner's cluster 30 below stays out)
-    const wy = workY(mm)
-    ctx = Object.assign({}, ctx, { near: { point: at, radius: WEB_R }, oreFilter: b => Math.abs(b.position.y - wy) <= 4 })
+    ctx = Object.assign({}, ctx, { near: { point: w0.position, radius: SHAFT_R }, keepOut: nests, levelY: wy, oreFilter: b => Math.abs(b.position.y - wy) <= WEB_DY })
   }
-  let veins = 0
+  const keepOut = ctx.keepOut || await nestsNear(bot, ctx.near ? ctx.near.point : scanAt, ctx.near ? ctx.near.radius : 64)
+  let veins = 0; let noRun = 0; let noWhy = null; let onLevel = null; let tunnelEnd = null // (tunnelEnd: where a web trip's own tunnel came into the shaft)
   // never a tunnel mouth in the yard or under the build: near home the trip STARTS only from inside our own mine (the
   // stairs take us down first; audit #27). Judged once, at the start - checked every turn, the first ore's tunnel led away
   // from the mine's recorded path and the trip ended after one vein, 13 iron in 40 minutes (2026-09-27)
@@ -600,16 +846,39 @@ async function takeKnownOre (bot, itemName, target, ctx = {}) {
     // underground only
     if (world.openSky(bot, world.feetPos(bot)) && (gather.onGrounds(bot.entity.position) || underBuild(world.feetPos(bot)))) { log('mine', 'known ore: out under the sky round home - ending the ore trip'); break }
     if (!inv.bestTool(bot, 'pickaxe', 4) && !await ensurePick(bot)) break
+    await keepWorkPick(bot)
+    // (AND A SWORD, made from the pack like the pickaxe: the iron one broke among the zombies, a web gives its string to a sword alone, and every web
+    //  left - 36 of them - fell out of the scan below unsaid: home with 20 of 101, a stone axe in hand all the way, 2026-12-23 11:19)
+    if (!inv.bestTool(bot, 'sword', 4) && (g.web || (inv.count(bot, 'cobblestone') >= 3 && craft().packMakes(bot, 'stone_sword')))) { await craft().keepTool(bot, 'sword', { noWithdraw: true, shouldStop: ctx.shouldStop }).catch(() => false); await craft().packUpTables(bot).catch(() => {}) }
+    if (g.web && !inv.bestTool(bot, 'sword')) { log('mine', 'no sword left and none to be made - the webs end here'); break }
     if (inv.freeSlots(bot) <= 2) await base().tossJunk(bot)
     // (ctx.near {point, radius}, ctx.oreFilter: a trip started at one outcrop works that outcrop - its vein and the rock-face
     //  coal round it - never the next-nearest ore anywhere in 64, a 40-block dig down from a hillside; audit 2026-09-28)
-    const ores = await world.scanBlocks(bot, g.blocks, { maxDistance: ctx.near ? ctx.near.radius : 64, count: 60, point: ctx.near ? ctx.near.point : home, filter: b => !refused.has(k(b.position)) && !move.inForeign(b.position) && inv.canHarvest(bot, b) && !fluidAround(bot, b.position) && !move.inZone(b.position, 2) && !gather.onGrounds(b.position) && !underBuild(b.position) && (!ctx.oreFilter || ctx.oreFilter(b)) })
-    if (!ores.length) break
+    // (ROUND THE TRIP'S OWN STAND IN ITS MINE, not round home: the face at y15 lies 115 from the hilltop home, home's 64 reaches
+    //  no deeper than y55 under it - the andesite trip arrived at the face, tunnelled 46 up to a vein under home (83s), got +8 and
+    //  dusk called it home; 14-18 andesite a trip all day for the castle's 490, 2026-11-15. Outside its mine the trip never
+    //  starts near home (the rule above) - home's 64 as before)
+    // (THE ORE WELL BELOW - no shaft down to it, the rule below - OUT OF THE SCAN: refused one at a time, each refusal a new
+    //  64-block scan, the andesite trip at a new mine's head read 2864 andesite cells 16-59 under it one scan each, 5 minutes
+    //  and 2864 log lines for +12, 2026-11-16 00:29-00:35 (andesite lies in blobs of hundreds). Read once a turn: the feet,
+    //  and whether they stand at the mine's own level)
+    const meY = Math.floor(bot.entity.position.y)
+    // (A WEB TRIP'S LEVEL IS THE SHAFT'S, wherever along it: by our own mine's walls the body was at no level at all out there, and the webs more than 5 under its feet
+    //  read as none left - 8 of 36, all hanging at y25-26 off a walk at y33)
+    const atLevel = (() => { const mm = mem.get().mine; const y = ctx.levelY != null ? ctx.levelY : inOwnMine(bot) && mm && mm.cursor ? workY(mm) : null; return y != null && Math.abs(bot.entity.position.y - y) <= 4 })()
+    const ores = await world.scanBlocks(bot, g.blocks, { maxDistance: ctx.near ? ctx.near.radius : 64, count: 60, point: ctx.near ? ctx.near.point : scanAt, filter: b => !refused.has(k(b.position)) && keepOut.every(q => world.dist3(q, b.position) > NEST_R) && (atLevel || b.position.y >= meY - 5) && !move.inForeign(b.position) && inv.canHarvest(bot, b) && !fluidAround(bot, b.position) && !move.inZone(b.position, 2) && !gather.onGrounds(b.position) && !underBuild(b.position) && (!require('./build').FILLER_ITEMS.test(itemName) || inRock(bot, b.position)) && (!ctx.oreFilter || ctx.oreFilter(b)) })
+    if (atLevel) onLevel = world.feetPos(bot)
+    // (UP AT A HIGH WEB the low ones are more than 5 under the feet: down to the level by the way it came up, nothing dug, and looked at from there)
+    if (!ores.length && g.web && !atLevel && onLevel && !(ctx.shouldStop && ctx.shouldStop())) {
+      const to = onLevel; onLevel = null
+      if ((await move.goTo(bot, new goals.GoalBlock(to.x, to.y, to.z), { timeoutMs: 60000, stuckMs: 12000, dig: false, place: false, label: 'back to the level of the webs', keepOut, shouldStop: ctx.shouldStop, stopOnWay: true })).ok) continue
+    }
+    if (!ores.length) { if (!atLevel && veins === 0) log('mine', `known ore: no ${itemName} left to tunnel to from here (none round, or all of it more than 5 under me - no shaft down to it)`); break }
     const me = bot.entity.position
     const o = ores.sort((x, y) => world.dist3(x.position, me) - world.dist3(y.position, me))[0]
     // (an ore well BELOW the feet is a planner's shaft straight down - never, but as the mine's own level work: the web trip's dig
     //  down from the surface broke into a cave and the bot fell 37, 2026-10-05; gather's "never a shaft" rule, here too; audit)
-    { const mm = mem.get().mine; if (o.position.y < Math.floor(bot.entity.position.y) - 5 && !(inOwnMine(bot) && mm && mm.cursor && Math.abs(bot.entity.position.y - workY(mm)) <= 4)) { refused.add(k(o.position)); log('mine', `${o.name} at ${move.fmt(o.position)} lies ${Math.floor(bot.entity.position.y) - o.position.y} below me - no shaft down to it`); continue } }
+    { if (o.position.y < Math.floor(bot.entity.position.y) - 5 && !atLevel) { refused.add(k(o.position)); log('mine', `${o.name} at ${move.fmt(o.position)} lies ${Math.floor(bot.entity.position.y) - o.position.y} below me - no shaft down to it`); continue } }
     // (a pick that HARVESTS it, not any pick: the stone one worn out, the wooden one dug iron_ore 7.5s for nothing - "+0 (0/2)",
     //  the shears never made and the leaves trip with them, 2026-10-03. One made if the pack has none; else the trip says so)
     if (!inv.canHarvest(bot, o)) {
@@ -622,29 +891,65 @@ async function takeKnownOre (bot, itemName, target, ctx = {}) {
     }
     // through the rock to it (the planner digs its own tunnel), then the block and its vein
     if (!act.reach(bot, o.position, 4.3)) {
-      const r = await move.goTo(bot, new goals.GoalLookAtBlock(o.position, bot.world, { reach: 4 }), { timeoutMs: g.web ? Math.max(120000, world.dist3(o.position, bot.entity.position) * 3000) : 120000, stuckMs: 15000, label: 'to the ore', shouldStop: ctx.shouldStop }) /* (a web's tunnel is ~3s a block, 84 blocks to the shaft) */
+      // (NEVER DUG FROM MORE THAN TWO UNDER IT when rock is under the ore: the drop lies in the hole it leaves, out of the
+      //  pickup's reach from the floor. With the look-at goal measured from the eye (patch-mc262.js) the walk ends 4 or 5 under
+      //  a wall's ore; open under it - a roof's ore - the drop falls to us; audit 132)
+      const goal = new goals.GoalLookAtBlock(o.position, bot.world, { reach: 4 })
+      // (A WEB HAS NO SHAPE for the look-at ray to hit: that goal was never met, and every web's walk ended "stuck" beside it. Its own: the eye
+      //  within 4 of its middle and nothing solid between; audit)
+      if (o.boundingBox !== 'block') { const mid = o.position.offset(0.5, 0.5, 0.5); goal.isEnd = n => { const eye = new (require('vec3').Vec3)(n.x + 0.5, n.y + 1.62, n.z + 0.5); const d = eye.distanceTo(mid); return d <= 4 && (d < 0.1 || !bot.world.raycast(eye, mid.minus(eye).normalize(), d)) } }
+      { const seen = goal.isEnd.bind(goal); const open = world.isAirish(world.at(bot, o.position.x, o.position.y - 1, o.position.z)); goal.isEnd = n => (open || o.position.y - n.y <= 2) && seen(n) }
+      if (g.web && world.dist3(o.position, bot.entity.position) > 48) { await openWay(bot, o.position, 6, { label: 'by the open way to the webs', keepOut, shouldStop: ctx.shouldStop, stopOnWay: true }).catch(() => null); if (ctx.shouldStop && ctx.shouldStop()) break }
+      // (stopOnWay: the first web's walk is minutes long - the dawn and the hurt line asked on it, not after it; audit)
+      const r = await move.goTo(bot, goal, { timeoutMs: g.web ? Math.max(120000, world.dist3(o.position, bot.entity.position) * 3000) : 120000, stuckMs: 15000, label: 'to the ore', spare: [itemName], keepOut, shouldStop: ctx.shouldStop, stopOnWay: !!g.web }) /* (a web's tunnel is ~3s a block, 84 blocks to the shaft) */
       // (and the rest of that pocket with it - the ores round the one refused, and round where the walk stuck: the next
       //  nearest was the same pocket past the same flowing water under home, four walks of 73-86s each, 2026-10-04)
-      if (!r.ok && !act.reach(bot, o.position, 4.5)) {
+      if (!r.ok && !act.reach(bot, o.position, act.ARM)) {
         refused.add(k(o.position))
         const here = bot.entity.position; let more = 0
-        for (const q of ores) if (!refused.has(k(q.position)) && (world.dist3(q.position, o.position) <= 3 || (world.dist3(q.position, here) <= 4 && !act.reach(bot, q.position, 4.5)))) { refused.add(k(q.position)); more++ }
+        for (const q of ores) if (!refused.has(k(q.position)) && (world.dist3(q.position, o.position) <= 3 || (world.dist3(q.position, here) <= 4 && !act.reach(bot, q.position, act.ARM)))) { refused.add(k(q.position)); more++ }
         if (more) log('mine', `the walk to ${o.name} at ${move.fmt(o.position)} failed (${r.why}) - ${more} more ore${more > 1 ? 's' : ''} in that pocket left too`)
         continue
       }
     }
-    if (!await act.dig(bot, o.position, { timeoutMs: 20000, noWalk: true })) { refused.add(k(o.position)); continue }
-    veins++
+    // (A COBWEB IS NO NATURAL BLOCK to act.dig's rule - "won't dig cobweb - crafted cobweb", 30 times in the first night among them, not one string,
+    //  2026-12-23 11:00. Whose place it hangs in is foreign.js's word, which dig asks before all else, force or not; nor one in a zone of ours)
+    if (!await act.dig(bot, o.position, { timeoutMs: 20000, noWalk: true, reachMax: act.ARM, force: !!g.web && o.name === 'cobweb' && !move.inZone(o.position) })) {
+      refused.add(k(o.position))
+      // (one reason, five running: the rule is against the trip, not the web - 30 walks from web to web for the same word the first night; audit)
+      const why = act.lastDigWhy() || 'no reason given'; noRun = why === noWhy ? noRun + 1 : 1; noWhy = why
+      if (g.web && noRun >= 5) { log('mine', `${noRun} cobwebs refused in a row (${why}) - the webs end here`); break }
+      continue
+    }
+    noRun = 0; veins++; if (g.web && !tunnelEnd) tunnelEnd = world.feetPos(bot)
+    if (g.web) veins += await cutWebs(bot, ores.filter(w => w !== o && !refused.has(k(w.position))), target - inv.count(bot, itemName) + 4, ctx.shouldStop) // (+4: some fall where no walk gets)
     for (let i = 0; i < 6 && await takeWallOres(bot); i++) {}
-    await act.collectDrops(bot, { radius: 5, maxMs: 6000 })
+    await act.collectDrops(bot, g.web ? { radius: 6, maxMs: 12000, only: e => !webBetween(bot, e.position) } : { radius: 5, maxMs: 6000 })
   }
   const got = inv.count(bot, itemName) - start
   if (got || veins) log('mine', `tunnelled to ${veins} ${itemName} ore vein(s): +${got} (${inv.count(bot, itemName)}/${target})`)
   // BACK THE WAY IT CAME: the tunnel is open behind us to the stand the trip began from (the mine's own path, near home) -
   // walked, nothing dug or placed. Left where the last vein ended, the way out climbed straight up there, or tunnelled to
   // the entrance and pillared it 40 high (2026-09-28). Failing that, the surfacing rules as before; audit
-  if (veins && world.dist3(bot.entity.position, mouth) > 4 && !(ctx.shouldStop && ctx.shouldStop())) {
-    const r = await move.goTo(bot, new goals.GoalBlock(mouth.x, mouth.y, mouth.z), { timeoutMs: 90000, stuckMs: 12000, dig: false, place: false, label: 'back along the ore tunnel', shouldStop: ctx.shouldStop })
+  // (ctx.backStop: a night's trip is stopped by the dawn, and the dawn is no reason not to walk back)
+  const noBack = ctx.backStop || ctx.shouldStop
+  if ((veins || ctx.backStop) && world.dist3(bot.entity.position, mouth) > 4 && !(noBack && noBack())) {
+    const back = (o) => move.goTo(bot, new goals.GoalBlock(mouth.x, mouth.y, mouth.z), Object.assign({ stuckMs: 12000, label: 'back along the ore tunnel', keepOut, shouldStop: noBack }, o))
+    // (BY THE TUNNEL IT DUG: aimed at the mine from the shaft's far end the planner cut a new one, 170b of rock and ~450s of it; to its own tunnel's end
+    //  first, through the open shaft; audit)
+    if (tunnelEnd && world.dist3(bot.entity.position, tunnelEnd) > 12) {
+      const by = o => move.goTo(bot, new goals.GoalNear(tunnelEnd.x, tunnelEnd.y, tunnelEnd.z, 1), Object.assign({ stuckMs: 12000, label: 'back along the ore tunnel', keepOut, shouldStop: noBack }, o))
+      const d = world.dist3(bot.entity.position, tunnelEnd); const r1 = await by({ timeoutMs: Math.max(60000, d * 700), dig: false, place: false })
+      if (!r1.ok && r1.why !== 'died' && !(noBack && noBack())) await by({ timeoutMs: Math.max(120000, d * 3000), dig: true, place: true, spare: [itemName] })
+    }
+    const far = world.dist3(bot.entity.position, mouth)
+    let r = await back({ timeoutMs: Math.max(90000, far * 700), dig: false, place: false })
+    // (A WEB TRIP'S WAY OUT IS NO WAY BACK: it drops 3 here and bridges there - over the real rock not one walk back got through without a block
+    //  dug, and "surfacing from here" is a shaft up 200 from home. Tunnelled back to the same stand, at the same level; audit)
+    // (AN ORE TRIP'S TOO, WHERE ITS OWN TUNNEL IS NEARER THAN THE DAYLIGHT: one step of two in the dug vein and no walk goes back over it, and "surfacing
+    //  from here" was a new shaft 57 up through the hill, 97s, with the mine's own stairs 14 blocks off, 2026-12-23 12:53)
+    const up = (move.surfaceYHere(bot) || mouth.y) - bot.entity.position.y; const near = far < up
+    if (!r.ok && (g.web || near) && r.why !== 'died' && !(noBack && noBack())) { log('mine', `no open way back along the tunnel (${r.why}) - digging back to ${move.fmt(mouth)}`); r = await back({ timeoutMs: Math.max(120000, far * 3000), dig: true, place: true, spare: [itemName] }) }
     if (!r.ok) log('mine', `could not walk back along the ore tunnel to ${move.fmt(mouth)} (${r.why}) - surfacing from here`)
   }
   return inv.count(bot, itemName) >= target
@@ -722,7 +1027,9 @@ async function mendFlight (bot, top, end, ctx = {}) {
       const whole = [ey + 2, ey + 1, ey].map(y => ({ x, y, z }))
       const cut = whole.filter(c => !air(c.x, c.y, c.z))
       const fl = world.at(bot, x, ey - 1, z)
-      if (cut.length && fl && world.isSolid(fl)) {
+      // (its floor gone as well: opened all the same, the pit below is mended after. Left alone, the TOP of the block in it was read as the step, and every step from there
+      //  down was "mended" one too high - blocks set into ten sound steps, and ten more on the next pass; audit)
+      if (cut.length && fl) {
         const r = world.dist3(world.feetPos(bot), prev) < 0.5 ? { ok: true } : await move.goTo(bot, new goals.GoalBlock(prev.x, prev.y, prev.z), { timeoutMs: 60000, stuckMs: 12000, dig: false, place: false, label: 'to the filled step', shouldStop: ctx.shouldStop })
         if (!r.ok) break
         // (never a fill that holds back a fluid: the filled cell can be all that keeps a cave's water or lava out of the stairs -
@@ -730,7 +1037,10 @@ async function mendFlight (bot, top, end, ctx = {}) {
         const wet = cut.map(c => fluidAround(bot, c, q => cut.some(o => o.x === q.x && o.y === q.y && o.z === q.z))).find(Boolean)
         if (wet) { log('mine', `${wet} beside the filled step at ${move.fmt({ x, y: ey, z })} - left as it is`); break }
         let opened = true
-        for (const c of cut) if (!await openCell(bot, c)) { opened = false; break }
+        // (a TABLE standing in them is our own, left where a pickaxe was made on the way: refused as someone's structure, one at x,y,z shut the stairs to the
+        //  iron, 2026-12-24 00:13. Only here, in the flight's own cut, and never one on record (openCell looks: act.dig, forced, does not ask that list);
+        //  someone else's place and a finished cell of a build act.dig refuses itself; audit)
+        for (const c of cut) if (!await openCell(bot, c, { litter: true })) { opened = false; break }
         if (opened) { await plugWater(bot, whole).catch(() => {}); await plugOpenings(bot, whole, { x: dx, z: dz }).catch(() => {}) }
         if (!opened) { log('mine', `the filled step at ${move.fmt({ x, y: ey, z })} would not open`); break }
         log('mine', `mended a filled step in the stairs at ${move.fmt({ x, y: ey, z })} (${cut.length} block${cut.length > 1 ? 's' : ''} dug)`)
@@ -738,10 +1048,10 @@ async function mendFlight (bot, top, end, ctx = {}) {
       }
     }
     const fy = feetAt(x, z, prev.y)
-    if (fy == null) break // (a step it cannot read: left as it is)
+    if (fy == null || fy > Math.max(prev.y - 1, end.y)) break // (a step it cannot read, or one that stands over the flight's own line: left as it is)
     // (a pit is ANY step lower than one down: the flight is cut 1:1, and its walk (walkFlight's legs) reads it so. A 3-deep
     //  cave hole under a step was read as a walkable drop and the mend read on from the cave's floor - the next five REAL
-    //  steps "filled" 3 over that line, their floors dug out (-2336,68..64 "mended a filled step (2 blocks dug)"), the
+    //  steps "filled" 3 over that line, their floors dug out ("mended a filled step (2 blocks dug)"), the
     //  stairs left with a dip and a walk down them stuck off the line, 2026-11-15 10:39-10:40. The step's own floor filled
     //  instead; the dip it dug is mended the same way, a block a step)
     if (prev.y - fy > 1) {
@@ -752,7 +1062,13 @@ async function mendFlight (bot, top, end, ctx = {}) {
       if (!air(cell.x, cell.y, cell.z) || !filler()) break
       const r = await move.goTo(bot, new goals.GoalBlock(prev.x, prev.y, prev.z), { timeoutMs: 60000, stuckMs: 12000, dig: false, place: false, label: 'to the pit in the stairs', shouldStop: ctx.shouldStop })
       if (!r.ok) break
-      if (!await act.place(bot, cell, filler(), { allowZones: ['*'] })) { log('mine', `the pit in the stairs at ${move.fmt(cell)} would not take a block`); break }
+      // (a cave open on both sides: nothing beside the step's floor to place it against - the hole filled from its own floor up, a
+      //  block on a block. One such step ended the mending of 34, the way down shut there, 2026-12-23 02:11)
+      const col = []; for (let y = fy; y < cell.y; y++) col.push({ x, y, z })
+      const beside = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0]].some(([ax, ay, az]) => { const b = world.at(bot, x + ax, cell.y + ay, z + az); return !!b && world.isSolid(b) })
+      let laid = true
+      if (!beside) for (const c of col) if (!filler() || !await act.place(bot, c, filler(), { allowZones: ['*'], noWalk: true })) { laid = false; break } // (from the step above only: out of reach, a pit over 3 deep, act.place walked for it - down into the pit, digging; audit)
+      if (!laid || !filler() || !await act.place(bot, cell, filler(), { allowZones: ['*'] })) { log('mine', `the pit in the stairs at ${move.fmt(cell)} would not take a block`); break }
       log('mine', `mended a pit in the stairs: a ${prev.y - fy}-block drop at ${move.fmt({ x, y: fy, z })} - a block at ${move.fmt(cell)}`)
       mended++
       prev = { x, y: nf, z }
@@ -761,17 +1077,77 @@ async function mendFlight (bot, top, end, ctx = {}) {
   return mended
 }
 
+// THE WAY TO THE ACTIVE LEVEL, flight by flight: each one left at the step the next one's stairs start beside - its foot, or a step half way down it (chooseLevel starts a level
+// from there). Walked to the foot every time, the bot passed the y33 branch, stood at y15 and had 18 up and 31 down to find on its own: through the caves, 62s, lost, up to the
+// surface - the redstone night of 2026-12-24 05:50. [{ P, leave, t, i, j }]: level P (the j-th) walked down to `leave`, then `t`, level i's first step
+const footOf = L => L.stairsEnd || L.cursor
+function stepBeside (P, t) {
+  const top = P.stairTop; const end = footOf(P); if (!end) return null
+  if (world.dist3(end, t) <= 1.5) return end
+  if (!top) return null
+  const dx = Math.sign(end.x - top.x); const dz = Math.sign(end.z - top.z); const n = Math.max(Math.abs(end.x - top.x), Math.abs(end.z - top.z)); const k = top.y - t.y
+  if ((dx && dz) || !n || top.y - end.y !== n || k < 0 || k > n) return null
+  const q = { x: top.x + dx * k, y: t.y, z: top.z + dz * k }
+  return Math.abs(q.x - t.x) + Math.abs(q.z - t.z) === 1 ? q : null
+}
+function wayDown (m, to = m.active || 0) {
+  const Ls = levelsOf(m); const out = []
+  for (let i = to; i > 0;) {
+    const t = Ls[i].stairTop; let j = 0; let leave = null
+    for (; j < i; j++) { leave = stepBeside(Ls[j], t); if (leave) break }
+    if (!leave) { j = i - 1; leave = footOf(Ls[j]) }
+    out.unshift({ P: Ls[j], leave, t, i, j }); i = j
+  }
+  return out
+}
+function lineDist (p, a, b) {
+  const d = { x: b.x - a.x, y: b.y - a.y, z: b.z - a.z }; const l = d.x * d.x + d.y * d.y + d.z * d.z
+  const s = l ? Math.max(0, Math.min(1, ((p.x - a.x) * d.x + (p.y - a.y) * d.y + (p.z - a.z) * d.z) / l)) : 0
+  return world.dist3(p, { x: a.x + d.x * s, y: a.y + d.y * s, z: a.z + d.z * s })
+}
+function armDist (me, L) { const f = footOf(L); if (!f) return Infinity; return Math.min(lineDist(me, L.stairTop || f, f), lineDist(me, f, L.cursor || f)) }
+// OUT OF A LEVEL THE WAY DOES NOT GO THROUGH, back up to where it left the way: the redstone in at y-57, the same night goes on for iron or stone at y15, and nothing led up
+// from there - the face walk was left to dig its own way, 72 up; audit. (up the stairs, as "out of the mine" is walked; one that fails: by the entrance)
+async function upToTheWay (bot, m, way, walkTo, stop) {
+  const Ls = levelsOf(m); const on = new Set(way.length ? way.flatMap(w => [w.j, w.i]) : [m.active || 0])
+  const me = world.feetPos(bot); const d = Ls.map(L => armDist(me, L)); const best = l => l.reduce((a, i) => d[i] < d[a] ? i : a, l[0])
+  const mine = best([...on]); let j = best(Ls.map((L, i) => i)); if (d[j] >= IN_LEVEL || d[mine] <= d[j] + 1.5) return null
+  while (!on.has(j)) {
+    if (stop && stop()) return { ok: false, why: 'stopped' }
+    const w = wayDown(m, j).pop()
+    if (w.leave.y > world.feetPos(bot).y) { log('mine', `up from the level at y${Ls[j].level} to ${move.fmt(w.leave)}, on the way to y${Ls[m.active || 0].level}`); const r = await move.goTo(bot, new goals.GoalBlock(w.leave.x, w.leave.y, w.leave.z), walkTo(w.leave)); if (!r.ok) return r }
+    j = w.j
+  }
+  return null
+}
+// (below the branch: on the way already, or down the wrong arm of it - the rest of that flight and its tunnel - with the climb back to make)
+function pastBranch (me, way, n) {
+  const { P, leave } = way[n]; const foot = footOf(P); if (world.dist3(leave, foot) < 0.5) return false
+  const off = Math.min(lineDist(me, leave, foot), lineDist(me, foot, P.cursor || foot))
+  return off < Math.min(...way.slice(n).map(w => armDist(me, w.L)))
+}
 async function downTheMine (bot, m, ctx = {}) {
-  if (!inOwnMine(bot) && world.dist3(bot.entity.position, m.entrance) > 3) await move.travel(bot, m.entrance, { range: 3, shouldStop: ctx.shouldStop, label: 'to mine', underground: true })
+  // (NOT THERE, AND NOT NEAR: the walks below are for the stairs - from 1300 blocks off, the boat refused at a shore, the one to the first flight was planned straight across the
+  //  country, no boat, no night, no way round anybody's place, 2026-12-24 15:13. No verdict on the mine either: three of those give a level up)
+  const toEntrance = async () => {
+    const r = await move.travel(bot, m.entrance, { range: 3, shouldStop: ctx.shouldStop, label: 'to mine', underground: true })
+    if (!r.ok && !inOwnMine(bot) && world.dist2(bot.entity.position, m.entrance) > 48) { log('mine', `the walk to the mine ended ${Math.round(world.dist2(bot.entity.position, m.entrance))}b short (${r.why}) - no trip`); return { ok: false, why: 'stopped short of the mine' } }
+    return null
+  }
+  if (!inOwnMine(bot) && world.dist3(bot.entity.position, m.entrance) > 3) { const no = await toEntrance(); if (no) return no }
   const Ls = levelsOf(m)
   // (the time a walk gets is its length's: a flight from the entrance to y15 is ~95 down - near 200 cells of stairs - and
   //  a flat 60s ran out at y70 every time, "blocked (timeout)" twice in a day on stairs that were open, one try from a new
   //  mine, 2026-10-03. A real block is the stuck check's - 12s - never the length's)
   const walkTo = p => { const q = bot.entity.position; const len = 2 * Math.abs(q.y - p.y) + Math.hypot(q.x - p.x, q.z - p.z); return { timeoutMs: Math.min(240000, Math.max(60000, len * 400)), stuckMs: 12000, dig: false, place: false, label: 'to mine face', shouldStop: ctx.shouldStop } }
-  for (let i = 1; i <= m.active; i++) {
-    const P = Ls[i - 1]; const foot = P.stairsEnd || P.cursor; const t = Ls[i].stairTop
+  const way = wayDown(m); for (const w of way) w.L = Ls[w.i]
+  { const u = await upToTheWay(bot, m, way, walkTo, ctx.shouldStop); if (u && !move.isVerdict(u)) return u
+    if (u) { const no = await toEntrance(); if (no) return no } } // (no way up the stairs: by the entrance, as before)
+  for (let n = 0; n < way.length; n++) {
+    const { P, leave: foot, t, i } = way[n]
     for (const [p, first] of [[foot, false], [t, i === m.active]]) {
-      if (Math.floor(bot.entity.position.y) < p.y) continue // (already below this point of the chain)
+      const back = p === foot && Math.floor(bot.entity.position.y) < p.y && pastBranch(world.feetPos(bot), way, n)
+      if (Math.floor(bot.entity.position.y) < p.y && !back) continue // (already below this point of the chain)
       if (ctx.shouldStop && ctx.shouldStop()) return { ok: false, why: 'stopped' }
       if (world.dist3(world.feetPos(bot), p) < 0.5) continue
       const open = [0, 1].every(dy => { const b = world.at(bot, p.x, p.y + dy, p.z); return b && world.isAirish(b) })
@@ -782,13 +1158,18 @@ async function downTheMine (bot, m, ctx = {}) {
         if (world.dist3(world.feetPos(bot), foot) >= 0.5 || !await digStep(bot, m, foot, t)) { log('mine', `the stairs to y${Ls[i].level} are blocked at ${move.fmt(t)} (the first step would not open)`); return { ok: false, why: 'blocked' } }
         continue
       }
-      const viaFlight = () => p === foot && P.stairTop && P.stairsEnd ? walkFlight(bot, P.stairTop, P.stairsEnd, p, walkTo, ctx.shouldStop) : move.goTo(bot, new goals.GoalBlock(p.x, p.y, p.z), walkTo(p))
+      // (ITS FLOOR DUG AWAY: the redstone taken at the foot lay under the next level's first step, and the step hung over the hole - no walk ends on it: 39s stuck a block short, one
+      //  of the three fails that give the level up, 2026-12-24 06:22. Laid again from the foot beside it)
+      if (first && !world.isSolid(world.at(bot, t.x, t.y - 1, t.z)) && world.dist3(world.feetPos(bot), foot) < 0.5 && await ensureFloor(bot, t)) log('mine', `the first step to y${Ls[i].level} had no floor - a block at ${move.fmt({ x: t.x, y: t.y - 1, z: t.z })}`)
+      const flight = p === foot && P.stairTop && !back && world.dist3(P.stairTop, foot) > 1.5
+      const viaFlight = () => flight ? walkFlight(bot, P.stairTop, foot, p, walkTo, ctx.shouldStop) : move.goTo(bot, new goals.GoalBlock(p.x, p.y, p.z), walkTo(p))
       let r = await viaFlight()
       // (blocked on the way to an upper level's foot: that flight mended from its top, and the walk once more - the active
       //  flight's own rule, below)
-      if (!r.ok && move.isVerdict(r) && p === foot && P.stairTop && P.stairsEnd) {
+      if (!r.ok && move.isVerdict(r) && flight && await mendFlight(bot, P.stairTop, foot, ctx) > 0) r = await viaFlight()
+      if (!r.ok && move.isVerdict(r) && flight) {
         if (world.dist3(world.feetPos(bot), P.stairTop) > 2) await move.goTo(bot, new goals.GoalBlock(P.stairTop.x, P.stairTop.y, P.stairTop.z), walkTo(P.stairTop)).catch(() => null)
-        if (world.dist3(world.feetPos(bot), P.stairTop) <= 2 && await mendFlight(bot, P.stairTop, P.stairsEnd, ctx) > 0) r = await viaFlight()
+        if (world.dist3(world.feetPos(bot), P.stairTop) <= 2 && await mendFlight(bot, P.stairTop, foot, ctx) > 0) r = await viaFlight()
       }
       if (!r.ok) {
         if (!move.isVerdict(r)) return { ok: false, why: r.why }
@@ -806,6 +1187,9 @@ async function downTheMine (bot, m, ctx = {}) {
     const viaFlight = () => A.stairTop ? walkFlight(bot, A.stairTop, A.stairsEnd, A.stairsEnd, walkTo, ctx.shouldStop) : move.goTo(bot, new goals.GoalBlock(A.stairsEnd.x, A.stairsEnd.y, A.stairsEnd.z), walkTo(A.stairsEnd))
     let r = await viaFlight()
     // (blocked: the flight walked from its top for a pit in it, and the walk once more if one was mended)
+    // (FROM WHERE THE WALK ENDED FIRST: the steps are read from afar and only the broken one is walked to. The climb back to the top came first, ran out of its time 17
+    //  short of it, and the mending never began, 2026-12-24 00:14)
+    if (!r.ok && move.isVerdict(r) && A.stairTop && await mendFlight(bot, A.stairTop, A.stairsEnd, ctx) > 0) r = await viaFlight()
     if (!r.ok && move.isVerdict(r) && A.stairTop) {
       if (world.dist3(world.feetPos(bot), A.stairTop) > 2) await move.goTo(bot, new goals.GoalBlock(A.stairTop.x, A.stairTop.y, A.stairTop.z), walkTo(A.stairTop)).catch(() => null)
       if (world.dist3(world.feetPos(bot), A.stairTop) <= 2 && await mendFlight(bot, A.stairTop, A.stairsEnd, ctx) > 0) r = await viaFlight()
@@ -830,7 +1214,7 @@ async function mineFor (bot, itemName, target, ctx = {}) {
   // a mine belongs near home; one dug before home existed (or far from it) is left behind
   if (m && home && world.dist2(m.entrance, home) > 96) { log('mine', `the old mine at ${move.fmt(m.entrance)} is far from home - starting one here`); m = null }
   if (m && !home && world.dist2(m.cursor, bot.entity.position) > 96) m = null
-  // a mine we died in lately has something living in it (a cave broke into it): leave it for good
+  // a mine we died in lately - its ground (diedInMine: a fall, the water, lava), or two mob deaths in one spot of it - is left for good
   // (a death in a deeper level's tunnel is that level's: it goes, the levels over it stay)
   ensureLevels(m)
   const dl = m ? diedInMine(m) : -1
@@ -842,10 +1226,11 @@ async function mineFor (bot, itemName, target, ctx = {}) {
   // (coal is everywhere under the ground: the mine at hand is worked for it - its walls give it, with the cobble - never
   //  left for a new one at coal's richest band: the first coal trip threw the y39 cobble mine away for a hillside at y100
   //  and every cobble trip after would dig new stairs back down, 2026-09-28)
-  const ore = itemName === 'coal' && m ? null : await oreLevel(bot, itemName).catch(() => null)
+  const g0 = craft().GATHER[itemName]; const webAt = m && g0 && g0.web ? await webLevel(bot, m).catch(() => null) : null
+  const ore = (itemName === 'coal' && m) || webAt ? null : await oreLevel(bot, itemName).catch(() => null)
   // (never a new mine for "the wrong level": the mine was thrown away for one and a new staircase dug from the surface -
   //  four entrances round home in one night for andesite, iron and deepslate, 2026-09-30)
-  if (m) m = pickLevel(m, ore, itemName)
+  if (webAt) { if ((m.active || 0) !== webAt.i) { setActive(m, webAt.i); saveMine(m) } ctx = Object.defineProperties({}, Object.assign(Object.getOwnPropertyDescriptors(ctx), { webY: { value: webAt.y, enumerable: true } })) } else if (m) m = pickLevel(m, ore, itemName)
   // (not under home's grounds: there every tunnel cell is refused - turn, turn, boxed in, abandoned, every trip; audit)
   if (!m && !ore && !world.openSky(bot, world.feetPos(bot)) && bot.entity.position.y < ((home && home.y) || 64) - 8 && !(home && Math.hypot(bot.entity.position.x - home.x, bot.entity.position.z - home.z) < HOME_CLEAR)) {
     // already underground: tunnel from right here
@@ -871,10 +1256,10 @@ async function mineFor (bot, itemName, target, ctx = {}) {
   // (an ore trip digs many blocks an ore: the room's sizing for it - 4 sticks for 11 raw_iron wore both picks out; audit A2)
   const oreTrip = !!(craft().GATHER[itemName] && craft().GATHER[itemName].ore)
   // (no cobwebs at the mine's level at all: no trip - before the provisioning and the walk)
-  if (craft().GATHER[itemName] && craft().GATHER[itemName].web && !(await websAtLevel(bot, m)).length) { log('mine', `no cobwebs within ${WEB_R} of the mine's level at y${workY(m)} - no ${itemName} this way`); return false }
+  if (craft().GATHER[itemName] && craft().GATHER[itemName].web && !webAt && !(await websAtLevel(bot, m)).length) { log('mine', `no cobwebs within ${WEB_R} of the mine's level at y${workY(m)} - no ${itemName} this way`); return false }
   // (an ore's dig is the rock round it too: ~30 blocks an ore wanted, not the pack's whole room - 14 sticks for 2-6 iron,
   //  a birch felled 100b+ out on every iron trip, 7 trees in two hours, 2026-10-04)
-  const digs = () => { const left = Math.max(0, target - inv.count(bot, itemName)); return oreTrip ? (craft().GATHER[itemName].web ? 2 * WEB_R + (m.stairsDone ? 0 : 3 * Math.max(0, m.cursor.y - (m.level != null ? m.level : m.cursor.y))) : left * 30) : left } /* (a new mine's web trip digs its stairs too - ~140 for 46 steps and the tunnel after; audit) */ // (webs: one tunnel to the shaft, ~2 blocks a step)
+  const digs = () => { const left = Math.max(0, target - inv.count(bot, itemName)); return oreTrip ? (craft().GATHER[itemName].web ? 2 * WEB_R + (m.stairsDone || webAt ? 0 : 3 * Math.max(0, m.cursor.y - (m.level != null ? m.level : m.cursor.y))) : Math.min(left, ctx.kit || left) * 30) : left } /* (a new mine's web trip digs its stairs too - ~140 for 46 steps and the tunnel after; audit) */ // (webs: one tunnel to the shaft, ~2 blocks a step)
   await provisionForMine(bot, digs())
   // an ore showing in a cave wall or a cliff first - and the vein behind it, each block dug bares the next
   if (craft().GATHER[itemName] && craft().GATHER[itemName].ore && await takeKnownOre(bot, itemName, target, ctx)) return true
@@ -905,7 +1290,9 @@ async function mineFor (bot, itemName, target, ctx = {}) {
   // down in the mine now: the known ore from here (from round home it waited for the stairs - #27)
   if (craft().GATHER[itemName] && craft().GATHER[itemName].ore && inOwnMine(bot) && await takeKnownOre(bot, itemName, target, ctx)) return true
   // (webs are found, never dug for: no tunnel on the chance of one)
-  if (craft().GATHER[itemName] && craft().GATHER[itemName].web && m.stairsDone) { log('mine', `no cobwebs taken from the mine for ${itemName} (${inv.count(bot, itemName)}/${target})`); return false }
+  if (craft().GATHER[itemName] && craft().GATHER[itemName].web && (m.stairsDone || webAt)) { log('mine', `no cobwebs taken from the mine for ${itemName} (${inv.count(bot, itemName)}/${target})`); return false }
+  // (stopped in the known ore: no plug in the tunnel for a trip that is over; audit)
+  if (ctx.shouldStop && ctx.shouldStop()) { saveMine(m); return inv.count(bot, itemName) >= target }
   log('mine', `mining for ${itemName} (${inv.count(bot, itemName)}/${target}) at ${move.fmt(m.cursor)}`)
   if (ctx.seal) await sealBehind(bot, m)
   let lastSave = Date.now()
@@ -916,6 +1303,7 @@ async function mineFor (bot, itemName, target, ctx = {}) {
   // and forth, forgiving itself each run, 8 minutes and more with no stone (2026-09-28)
   let turnFrom = null; let turnSide = 0
   let spinAt = Date.now(); let spins = 0
+  let foot = !!m.stairsDone // (the known ore was asked for from this level's floor)
   while (inv.count(bot, itemName) < target) {
     await new Promise(r => setImmediate(r)) // yield: never spin on resolved promises
     // 30 passes in under a second is a loop with nothing happening in it (two such spins today): stop
@@ -923,8 +1311,16 @@ async function mineFor (bot, itemName, target, ctx = {}) {
     const why = mineShouldPause(bot, ctx)
     if (why === 'no pickaxe') { if (!await ensurePick(bot)) return false; continue }
     if (why) { log('mine', `pausing: ${why}`); saveMine(m); return inv.count(bot, itemName) >= target }
+    // (AN ORE ONLY AN IRON PICKAXE TAKES, and none left: every block on is for nothing, and the ore in the face goes with it, broken by a stone one; audit)
+    if (g0 && g0.tier >= 3 && inv.toolTier(bot, 'pickaxe') < g0.tier) { log('mine', `no pickaxe left that takes ${itemName} - the trip ends here (${inv.count(bot, itemName)}/${target})`); saveMine(m); return false }
+    // THE STAIRS JUST CAME DOWN TO THEIR LEVEL: the known ore, from here, before a step of blind tunnel. It was asked for at the
+    // trip's start, at a new mine's entrance, where all of it lies "more than 5 under me", and not again: 96 steps of stairs to
+    // y19, then 20 cells of tunnel past 494 raw_iron round y11, dusk and home with none, 2026-12-23 01:59 (each new level's too)
+    if (!m.stairsDone) foot = false
+    else if (!foot) { foot = true; saveMine(m); const g = craft().GATHER[itemName]; if (g && g.ore && !g.web) { log('mine', `the stairs are down at y${m.cursor.y} - the known ${itemName} from here first`); if (await takeKnownOre(bot, itemName, target, ctx)) return true; continue } }
     await reflex.waitClear()
     if (!inv.bestTool(bot, 'pickaxe', 4)) { if (!await ensurePick(bot)) { saveMine(m); return false } }
+    await keepWorkPick(bot)
     if (inv.freeSlots(bot) <= 2) {
       await base().tossJunk(bot)
       if (inv.freeSlots(bot) <= 2 && ctx.seal) {
@@ -956,7 +1352,7 @@ async function mineFor (bot, itemName, target, ctx = {}) {
     // every 25s, zero cobble, for as long as it was left)
     const here = world.feetPos(bot)
     if (Math.abs(here.x - m.cursor.x) + Math.abs(here.z - m.cursor.z) > 1 || Math.abs(here.y - m.cursor.y) > 1) {
-      const back = await move.goTo(bot, new goals.GoalBlock(m.cursor.x, m.cursor.y, m.cursor.z), { timeoutMs: 30000, stuckMs: 8000, label: 'back to mine face' })
+      const back = await move.goTo(bot, new goals.GoalBlock(m.cursor.x, m.cursor.y, m.cursor.z), { timeoutMs: Math.max(30000, Math.min(180000, world.dist3(here, m.cursor) * 3000)), stuckMs: world.dist3(here, m.cursor) > 8 ? 15000 : 8000, label: 'back to mine face' }) /* (30s for a knock-back; from an ore 40 off the way back is dug again, 3s a block, and out of time was a strike on the mine; audit) */
       // (one lost walk back is a strike, the stairs' three - not the mine: a knock-back by a fight and one 30s walk threw away
       //  a mine an hour old, 2026-10-03)
       if (!back.ok && !move.isVerdict(back)) { log('mine', `back to the mine face at ${move.fmt(m.cursor)}: ${back.why} - no strike, the next trip goes on`); return false } // (a reflex's interruption is no fault of the mine: 'interrupted' counted a strike, 2026-10-03)
@@ -1042,15 +1438,56 @@ async function sealBehind (bot, m) {
   const side = { x: -m.dir.z, z: m.dir.x }
   const cells = []
   if (m.stairsDone) { for (const k of [0, 1, -1]) for (const dy of [0, 1, 2]) cells.push({ x: back.x + side.x * k, y: me.y + dy, z: back.z + side.z * k }) } else for (const dy of [0, 1]) cells.push({ x: back.x, y: me.y + up + dy, z: back.z })
-  let placed = 0; let open = 0
+  let placed = 0; let open = 0; const way = []
   for (const p of cells) {
     const c = world.at(bot, p.x, p.y, p.z)
     if (!c || !world.isAirish(c)) continue
     const f = fillerItem(bot)
-    if (f && await act.place(bot, p, f.name)) placed++; else open++
+    if (f && await act.place(bot, p, f.name)) { placed++; if (p.x === back.x && p.z === back.z && p.y <= me.y + up + 1) way.push({ ...p, name: f.name }) } else open++
   }
+  // (what stands in our own way out, for openPlug)
+  if (way.length) { m.plugs = (m.plugs || []).concat([{ at: { x: me.x, y: me.y, z: me.z }, cells: way }]).slice(-6); saveMine(m) }
   // (what happened, not what was meant: a plug with cells still open is said so)
   if (placed || open) log('mine', `sealed the passage behind me (${placed} blocks${open ? `, ${open} cell(s) still open - ${fillerItem(bot) ? 'would not place' : 'out of filler'}` : ''})`)
+}
+
+// OUR OWN PLUG OUT OF OUR OWN WAY: the way out of the mine is walked, not dug (the stairs are kept), so the plug laid for the night shut it - no path up the
+// stairs, 4 minutes round by the caves, a skeleton in them, 2026-12-23 19:52. Its feet and head cells taken out, the last one laid first; what is not the
+// block we put there is let be. Only from inside: one that cannot be walked to stays noted, and the climb goes on as it did
+// (only one between us and the entrance: a plug of a deeper level, or one we stand outside of, is not in the way; audit)
+async function openPlug (bot, { shouldStop } = {}) {
+  const m = mem.get().mine; if (!m || !(m.plugs || []).length) return
+  // (how far down the way in a place lies, and how far off it: measured on the line between its points - a tunnel has only its two ends)
+  const pts = minePath(m)
+  const down = q => {
+    let best = { at: 0, d: Infinity }; let run = 0
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[Math.max(0, i - 1)]; const b = pts[i]; const len = world.dist3(a, b)
+      const t = len ? Math.max(0, Math.min(1, ((q.x - a.x) * (b.x - a.x) + (q.y - a.y) * (b.y - a.y) + (q.z - a.z) * (b.z - a.z)) / (len * len))) : 0
+      const d = world.dist3({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }, q)
+      if (d < best.d) best = { at: run + len * t, d }
+      run += len
+    }
+    return best
+  }
+  for (const g of m.plugs.slice().reverse()) {
+    if (shouldStop && shouldStop()) return
+    if (g.cells.some(c => !world.at(bot, c.x, c.y, c.z))) continue // (not loaded: not known to stand, no walk to it; audit)
+    const left = () => g.cells.filter(c => { const b = world.at(bot, c.x, c.y, c.z); return !b || b.name === c.name })
+    if (!left().length) { m.plugs = m.plugs.filter(q => q !== g); saveMine(m); continue }
+    { const p = down(g.at); if (p.d > 8 || p.at > down(bot.entity.position).at + 1.5) continue }
+    if (left().length && world.dist3(bot.entity.position, g.at) > 1.5) {
+      const r = await move.goTo(bot, new goals.GoalBlock(g.at.x, g.at.y, g.at.z), { timeoutMs: 60000, stuckMs: 10000, dig: false, label: 'to our plug', shouldStop })
+      if (!r.ok) continue
+    }
+    // (never opened onto a mob waiting at it: 20s for it to go. Still there, it is met awake, not with a creeper's face in the hole at once; audit)
+    const at = Date.now(); const by = () => reflex.hostiles(12).some(h => h.e.name !== 'bat' && g.cells.some(c => world.dist3(h.e.position, c) < 5))
+    while (by() && Date.now() - at < 20000 && !(shouldStop && shouldStop())) await move.sleep(500)
+    for (const c of left().sort((a, b) => b.y - a.y)) await act.dig(bot, c, { noWalk: true, timeoutMs: 12000 })
+    if (left().length) continue
+    log('mine', `took our plug out of the way at ${move.fmt(g.at)}`)
+    m.plugs = m.plugs.filter(q => q !== g); saveMine(m)
+  }
 }
 
 // A tunnel that breaks into a cave is a door for every mob in that cave (a zombie and a skeleton came in
@@ -1111,7 +1548,7 @@ async function plugWater (bot, cells) {
 // (the castle and the base at any depth, as ever; the zones on the ground - the orchard's saplings, the farm, the pen - only
 //  near their floor: 53 sapling boxes over the hill refused the new mine's stairs at y45-49, 65 blocks under the saplings,
 //  and two levels were given up for it, 2026-11-15 09:03. A column with no y is the mine's depth, as above)
-const DEEP_ZONES = new Set(['build', 'base'])
+const DEEP_ZONES = new Set(['build', 'built', 'base'])
 const ZONE_UNDER = 6
 function underOwnZone (p) {
   const y = p.y != null ? p.y : -64
@@ -1231,4 +1668,4 @@ async function openTunnelCell (bot, m, from, q) {
   return true
 }
 
-module.exports = { lastTripTunnelled, resetTripTunnelled, mineFor, chooseEntrance, takeWallOres, takeKnownOre, inOwnMine, oreLevel, mineBox, minePath, ensureLevels, levelsOf, setActive, saveMine, chooseLevel, pickLevel, descentStart, flightCells, abandonMine, downTheMine }
+module.exports = { spawnerMob, nestWay, nestFor, putOutNest, openPlug, webLevel, lookForWebs, websDue, websNone, lastTripTunnelled, resetTripTunnelled, mineFor, chooseEntrance, takeWallOres, takeKnownOre, inOwnMine, oreLevel, mineBox, minePath, ensureLevels, levelsOf, setActive, saveMine, chooseLevel, pickLevel, descentStart, flightCells, abandonMine, downTheMine }

@@ -62,6 +62,10 @@ function woodFamilyAlt (name) {
 // What goes into a composter that nothing else of ours wants: sheared tufts and sea grass (seeds feed the farm,
 // saplings the orchard, leaves are build blocks). 30% a layer each - seven layers a bone meal.
 const COMPOSTABLE = /^(short_grass|fern|kelp|seagrass)$/
+// (AND THE SEEDS BEYOND THE FARM'S: 5816 wheat seeds lay in the chests of a farm of sixty cells, 2026-12-23, while the bone meal for the
+//  build's tall grass and the garden's flowers was to be sheared a tuft at a time. SEED_KEEP stays: the whole farm sown twice over)
+const COMPOST_ANY = /^(short_grass|fern|kelp|seagrass|wheat_seeds)$/
+const SEED_KEEP = 128
 const COMPOST_PER_MEAL = 21 // the first item always lands, the next six layers at 30%: 1 + 6/0.3
 
 // COPPER AGES: exposed/weathered/oxidized copper is plain copper plus time, and wax only stops the clock. When the
@@ -84,7 +88,7 @@ function copperAlt (name) {
 
 // Graph nodes that stand for a whole class of items (any member will do).
 // (the dye plants' classes - yellow_flower, white_flower... - are added from the recipe graph: readDyes)
-const CLASSES = { log: LOG_ANY, planks: PLANKS_ANY, fuel: FUEL_ANY, red_flower: RED_FLOWER, wood_slab: WOOD_SLAB_ANY, stripped_log: STRIPPED_LOG, compostable: COMPOSTABLE }
+const CLASSES = { log: LOG_ANY, planks: PLANKS_ANY, fuel: FUEL_ANY, red_flower: RED_FLOWER, wood_slab: WOOD_SLAB_ANY, stripped_log: STRIPPED_LOG, compostable: COMPOST_ANY }
 function nodeOf (name) {
   if (CLASSES[name]) return name
   if (exactWood() && (LOG_ANY.test(name) || STRIPPED_LOG.test(name) || PLANKS_ANY.test(name)) && speciesOf(name)) return name
@@ -92,7 +96,8 @@ function nodeOf (name) {
   if (STRIPPED_LOG.test(name)) return 'stripped_log'
   if (PLANKS_ANY.test(name)) return 'planks'
   if (FUEL_ANY.test(name)) return 'fuel'
-  if (RED_FLOWER.test(name)) return 'red_flower'
+  // (never a red flower's own name -> the class: only the red DYE takes any of them, and it asks for the class itself. A rose bush cell folded in was "covered" by the 16
+  //  poppies in the chest - 12 rose bushes and a red tulip never asked for, in a flower forest with the build open for them, 2026-12-24; audit)
   return name
 }
 
@@ -125,6 +130,8 @@ const PREFER = {
   smooth_stone: { smelt: 'stone' },
   cracked_stone_bricks: { smelt: 'stone_bricks' },
   glass: { smelt: 'sand' },
+  kelp: { raw: true }, // off a sea's bank (clay.cutKelp)
+  dried_kelp: { smelt: 'kelp' },
   iron_ingot: { smelt: 'raw_iron' },
   gold_ingot: { smelt: 'raw_gold' },
   water_bucket: { raw: true }, // a bucket filled at still water (forage): the graph has no recipe for it
@@ -215,10 +222,16 @@ const SMELT_INPUTS = new Set(Object.values(PREFER).filter(r => r.smelt).map(r =>
 // ~250 balls. A biome's own things cost the walk to that biome (blue orchids: swamps; cocoa: jungles).
 const RAW_COST = {
   clay_ball: 2.5, log: 3, cobblestone: 1, granite: 4, andesite: 4, diorite: 4, tuff: 4, cobbled_deepslate: 2, sand: 1, dirt: 0.5, gravel: 1, fuel: 3, white_wool: 25, red_flower: 8, raw_iron: 20, raw_copper: 10, leather: 30,
-  string: 20, sugar_cane: 3, lapis_lazuli: 15, diamond: 120, raw_gold: 30, ink_sac: 25, cocoa_beans: 12, cactus: 12, sea_pickle: 30, pumpkin: 15,
+  string: 20, sugar_cane: 3, lapis_lazuli: 15, diamond: 120, raw_gold: 30, ink_sac: 25, cocoa_beans: 12, cactus: 12, sea_pickle: 30, kelp: 12, pumpkin: 15,
   bamboo: 3, vine: 5, snowball: 2, moss_block: 40, honeycomb: 60, obsidian: 90, short_grass: 1.5, fern: 3, compostable: 1.5,
   beetroot: 20, dead_bush: 6, red_mushroom: 10, brown_mushroom: 10, azalea: 30, flowering_azalea: 30, water_bucket: 8
 }
+// ONCE THERE, a unit of what grows in patches: RAW_COST has the trip in it, and a trip to a place known is counted by its own walk - with both, 50 moss
+// from the patch seen 700b off were 2000s of taking and never the best trip, at 0.2s a block dug, 2026-12-23. (pumpkins stand a few steps apart)
+const TAKE_COST = { moss_block: 3, cactus: 4, sea_pickle: 5, pumpkin: 6 }
+// (and what one spot of it is good for: a sighting is a place, not a count - twenty pumpkins were priced on one seen; audit)
+const SPOT_HOLDS = { moss_block: 64, cactus: 8, sea_pickle: 8, pumpkin: 6 }
+function takeCost (raw) { return raw in TAKE_COST ? TAKE_COST[raw] : rawCost(raw) }
 // the plants: a common flower of the plains and forests, or one biome's
 const PLANT_COST = { blue_orchid: 20, lily_of_the_valley: 12, allium: 12, open_eyeblossom: 40, closed_eyeblossom: 40, cactus_flower: 25, wildflowers: 10, pink_petals: 10 }
 const LEAVES_COST = { oak: 1.5, birch: 1.5, spruce: 1.5, dark_oak: 2, jungle: 3, acacia: 3, cherry: 5, mangrove: 5, azalea: 10, flowering_azalea: 12, pale_oak: 12 }
@@ -345,20 +358,28 @@ function makePlanner (md, { accepts = () => null, sourceable = () => true, gener
       demand[k] = (demand[k] || 0) + c; top[k] = (top[k] || 0) + c
     }
     // consumers before ingredients (reverse post-order of a DFS; a cycle is cut where it closes)
+    // (AND A CLASS AFTER EVERYTHING NAMED IN IT - any orange flower, any log, any planks: what the named needs took is no longer there for it. 16
+    //  orange tulips answered the 16 pots AND the ten orange dyes, and the bot walked home from the meadow 2500b off ten short, 2026-12-24.
+    //  Compost's stock leaves the cells' own out already: compostKeep)
     const post = []; const seen = new Set(); const onStack = new Set()
+    const classesOf = n => CLASSES[n] ? [] : Object.keys(CLASSES).filter(c => c !== 'compostable' && CLASSES[c].test(n))
     const visit = n => {
       if (seen.has(n)) return
       seen.add(n); onStack.add(n)
       for (const e of edges(n)) if (!onStack.has(e)) visit(e)
+      for (const c of classesOf(n)) if (!onStack.has(c)) visit(c)
       onStack.delete(n); post.push(n)
     }
     Object.keys(demand).forEach(visit)
     const order = post.reverse()
-    const left = {}
+    const left = {}; const named = {}
     const take = (node, n) => {
       const k = poolKey(node)
-      if (!(k in left)) left[k] = Math.max(0, (stock(node) || 0) + (inFlight(node) || 0))
-      const t = Math.min(n, left[k]); left[k] -= t; return t
+      if (!(k in left)) {
+        let gone = 0; if (CLASSES[node] && node !== 'compostable') for (const m in named) if (CLASSES[node].test(m)) gone += named[m]
+        left[k] = Math.max(0, (stock(node) || 0) + (inFlight(node) || 0) - gone)
+      }
+      const t = Math.min(n, left[k]); left[k] -= t; if (!CLASSES[node]) named[node] = (named[node] || 0) + t; return t
     }
     // sites: the places the plan's handwork needs the world to have (water to set concrete)
     const out = { crafts: [], smelts: [], raw: {}, demand: {}, top, smeltTotal: 0, unknown: [], sites: [] }
@@ -428,16 +449,29 @@ function accepts (name) {
 }
 function poolRe (name) { return CLASSES[name] || accepts(name) || null }
 const matches = name => { const re = poolRe(name); return n => n === name || (!!re && re.test(n)) }
-function held (bot, name) { return L.inv.count(bot, matches(name)) }
-function banked (name) { const t = matches(name); let n = 0; for (const [k, v] of Object.entries(L.base.bankCounts())) if (t(k)) n += v; return n }
-function stock (bot, name) { return held(bot, name) + banked(name) }
+// (WHAT IS NO COMPOST: the farm's seeds, and the short grass and fern the build places itself - the tufts went in first, and 35 sheared
+//  for the castle's tall grass were gone into two of its bone meals; audit. The chests' count first toward the keep, then the pack's)
+function compostKeep (bot, item) {
+  if (item === 'wheat_seeds') return SEED_KEEP
+  try { const need = (L.build.cachedStatus(bot) || { need: {} }).need; return (need[item] || 0) + (item === 'kelp' ? 9 * (need.dried_kelp_block || 0) + (need.dried_kelp || 0) : 0) } catch { return 0 }
+}
+// (how many of `item` in the pack may go into the composter)
+function compostSpare (bot, item) { return COMPOST_ANY.test(item) ? Math.max(0, L.inv.count(bot, item) - Math.max(0, compostKeep(bot, item) - (L.base.bankCounts()[item] || 0))) : 0 }
+function held (bot, name) {
+  if (name !== 'compostable') return L.inv.count(bot, matches(name))
+  let n = 0; for (const k of new Set(L.inv.items(bot).map(i => i.name))) n += compostSpare(bot, k); return n
+}
+function banked (bot, name) { const t = matches(name); let n = 0; for (const [k, v] of Object.entries(L.base.bankCounts())) if (t(k)) n += name === 'compostable' ? Math.max(0, v - compostKeep(bot, k)) : v; return n }
+function stock (bot, name) { return held(bot, name) + banked(bot, name) }
 
 // Take up to `want` more of an item (or anything standing in for it) out of the chests: the exact item first,
 // then the most plentiful stand-in.
-async function withdrawPool (bot, name, want) {
+async function withdrawPool (bot, name, want, keep = {}) {
   if (want <= 0) return 0
   const t = matches(name)
-  const bank = L.base.bankCounts()
+  const bank = { ...L.base.bankCounts() }
+  if (name === 'compostable') for (const k of Object.keys(bank)) if (t(k)) bank[k] = Math.max(0, bank[k] - compostKeep(bot, k))
+  for (const k in keep) if (k !== name && bank[k] > 0 && t(k)) bank[k] = Math.max(0, bank[k] - keep[k]) // (a dye's plants: never the ones the cells wait for)
   const names = Object.keys(bank).filter(n => t(n) && bank[n] > 0).sort((a, b) => (b === name) - (a === name) || bank[b] - bank[a])
   let got = 0
   for (const n of names) {
@@ -464,9 +498,44 @@ function getPlanner (bot) {
 // (water for concrete). A source searched for round this home and not found (forage.exhausted) has no route until a
 // sighting or a new home says otherwise - its cells wait, and another source of the same thing is taken (route()).
 const OWN_TRIPS = new Set(['clay_ball', 'sand', 'cobblestone', 'log', 'fuel', 'white_wool', 'red_flower'])
+// WHAT ONE RAW ALONE OPENS: for each raw the build is short of, the cells that go in with it and what the stock holds - { raw: { cells, takes } }.
+// By the stock for THOSE cells, not by what the whole build is short of: 104 gray panes wanted sand and five of the six gray dyes in the
+// chest, but ink for other cells was short - the sand read as 23 cells' worth, a block every 8.5s went on, 2026-12-23 05:57.
+// The cells that take the least of it first, each asked together with the ones before it: the same dye is not counted twice
+// As many of an item's cells as go in, not all or none: four gray dyes are 80 of the 104 panes. `wanted`: the raws asked about
+// LESS THE CELLS THE STOCK MAKES WITH NONE OF IT: 18 of white wool's cells were the chests' own already, and a trip for 15 wool was worth 18.
+// takes: what those cells want of it beyond the stock; audit
+function openedBy (bot, need, tot, wanted = () => true) {
+  const pl = getPlanner(bot); const users = {}; const out = {}; const held = {}; const asked = {}
+  const ask = r => r in asked ? asked[r] : (asked[r] = !!wanted(r))
+  const v = planView(bot); const view = { ...v, stock: n => held[n] !== undefined ? held[n] : (held[n] = v.stock(n)) }
+  for (const [item, n] of Object.entries(need)) {
+    const lack = n - stock(bot, item); if (lack <= 0) continue
+    let raw = {}; try { raw = pl.plan({ [item]: lack }).raw } catch { continue }
+    for (const [r, k] of Object.entries(raw)) if (r !== 'fuel' && tot[r] > 0 && ask(r)) (users[r] = users[r] || []).push({ item, lack, per: k / lack })
+  }
+  for (const [r, l] of Object.entries(users)) {
+    let got = {}; let got0 = {}; let cells = 0; let free = 0
+    for (const u of l.sort((a, b) => a.per - b.per)) {
+      const have = need[u.item] - u.lack; const withN = n => ({ ...got, [u.item]: have + n })
+      // (`but`, the raw asked about, never counts against itself: "searched out round home" says no trip of a day finds it, and what it opens is asked for the way to country not seen yet. Two
+      //  blue orchids were the castle's last cells, worth nothing by this sum, and no expedition was booked, 2026-12-24 13:49)
+      const goesIn = (needs, but) => { const p = pl.plan(needs, view); return !p.unknown.some(x => x !== but) && !Object.keys(p.raw).some(x => x !== but && x !== 'fuel' && p.raw[x] > 0) }
+      const opens = n => goesIn(withN(n), r); const opens0 = n => goesIn({ ...got0, [u.item]: have + n }, null)
+      let n = u.lack
+      if (!opens(n)) { let lo = 0; if (u.lack >= 8) for (let hi = n; hi - lo > 1;) { const mid = (lo + hi) >> 1; if (opens(mid)) lo = mid; else hi = mid } n = lo }
+      if (n < 1) continue
+      got = withN(n); cells += n
+      let f = opens0(n) ? n : 0; if (!f && n > 1 && opens0(1)) { f = 1; for (let hi = n; hi - f > 1;) { const mid = (f + hi) >> 1; if (opens0(mid)) f = mid; else hi = mid } }
+      if (f) { got0 = { ...got0, [u.item]: have + f }; free += f }
+    }
+    if (cells > free) out[r] = { cells: cells - free, takes: pl.plan(got, view).raw[r] || 0 }
+  }
+  return out
+}
 function hasRoute (raw) {
   const c = L.craft; const f = L.forage
-  if (f.exhausted(raw) && !(f.landLead && f.landLead(raw))) return false // (a plant searched out round home still has its own land to go to - forage.landLead)
+  if (f.exhausted(raw) && !(f.landLead && f.landLead(raw)) && !(f.treesLead && f.treesLead(raw))) return false // (searched out round home, a plant still has its own land to go to - forage.landLead - and a wood its own country: forage.treesLead)
   return OWN_TRIPS.has(raw) || !!c.GATHER[raw] || !!c.HUNT[raw] || f.handles(raw)
 }
 const unsourcedMemo = new Map(); let memoGen = null
@@ -500,14 +569,16 @@ function wanted (bot, name) { return wantedSet(bot)(name) }
 // a plan against the live stock (pack + chests + what is cooking)
 // (`noInFlight`: the stock alone - nothing credited for what sits in a furnace; the builder's "the plan says covered and none
 //  came" verdict, which a batch of bricks still smelting is not; audit)
-function planFor (bot, needs, { noInFlight = false } = {}) {
+// (the stock as a plan reads it, taken once: many small plans in a row ask it of the same moment - openedBy)
+function planView (bot, { noInFlight = false } = {}) {
   const inFlight = noInFlight ? () => 0 : n => n === 'fuel' ? L.smelt.inFlight('charcoal') : L.smelt.inFlight(n)
   // (fuel is counted in coals - eight smelts each; a lava bucket, pack or bank, is a hundred smelts: twelve coals. Only
   //  the planner's count - never the 'fuel' class itself, or a torch would be crafted of a lava bucket; 2026-09-28)
   const lava = () => L.inv.count(bot, 'lava_bucket') + ((L.base.bankCounts() || {}).lava_bucket || 0)
   const res = scaffoldReserve(bot)
-  return getPlanner(bot).plan(needs, { stock: n => Math.max(0, stock(bot, n) - (res[n] || 0)), inFlight, fuelCredit: lava() * 12 })
+  return { stock: n => Math.max(0, stock(bot, n) - (res[n] || 0)), inFlight, fuelCredit: lava() * 12 }
 }
+function planFor (bot, needs, opts) { return getPlanner(bot).plan(needs, planView(bot, opts)) }
 // THE SCAFFOLD'S OWN FILLER IS NO BUILD STOCK: the builder keeps SCAFFOLD_WANT filler for its supports, pillars and towers
 //  (build.ensureScaffold), and a plan that counted it twice was never short of what the scaffold eats. Coarse dirt (2 dirt + 2
 //  gravel) read covered in the next layers by the 8 dirt in the pack - the scaffold's - so no trip ever went for dirt, the
@@ -516,6 +587,7 @@ function planFor (bot, needs, { noInFlight = false } = {}) {
 //  need of them - does not cover. -> { name: count }
 function scaffoldReserve (bot) {
   const out = {}
+  try { if (L.forage.mossSeed && L.forage.mossSeed(bot)) out.moss_block = 1 } catch {} // (the moss bed's own seed; audit)
   try {
     const b = L.build; const F = b.FILLER_ITEMS; const want = b.SCAFFOLD_WANT
     if (!F || !want || !b.getJob || !b.getJob()) return out
@@ -544,8 +616,27 @@ function formFor (bot, name, species) {
 // Make the crafts of a plan from what the pack and chests hold - never gathers (a shortfall is the gatherer's
 // job, chosen by the director). `keep`: counts of ingredients the build places itself in this window (logs for
 // log cells, bricks for brick cells): a craft never eats those. Returns the number of crafts made.
+// (A DYE'S PLANT IS A CLASS, THE CELLS' OWN IS A NAME: the keep above is by name, and the orange dye was free to eat the tulips the pots
+//  wait for. -> { plant: n the whole build still places }, 2026-12-24)
+function plantCells (bot, cls) {
+  if (!/_flower$/.test(cls) || !CLASSES[cls]) return {}
+  let need = {}; try { need = (L.build.cachedStatus(bot) || {}).need || {} } catch {}
+  return Object.fromEntries(Object.entries(need).filter(([n, c]) => c > 0 && CLASSES[cls].test(n)))
+}
+// (how many of a plant in the pack the cells can spare - the chests' count first toward their keep)
+function plantSpare (bot, name, cells) { return Math.max(0, L.inv.count(bot, name) - Math.max(0, (cells[name] || 0) - (L.base.bankCounts()[name] || 0))) }
 async function makeCrafts (bot, crafts, { keep = {}, shouldStop } = {}) {
   let made = 0
+  if (crafts.some(c => c.per.sugar_cane)) keep = { ...keep, sugar_cane: Math.max(keep.sugar_cane || 0, require('./canefarm').seedKeep(bot)) } // (the cane farm's seed)
+  if (crafts.some(c => c.per.moss_block)) keep = { ...keep, moss_block: (keep.moss_block || 0) + L.forage.mossSeed(bot) } // (and the moss bed's; audit)
+  const cells = {}
+  for (const c of crafts) {
+    for (const ing in c.per) {
+      const p = plantCells(bot, ing); if (!Object.keys(p).length) continue
+      Object.assign(cells, p)
+      keep = { ...keep, [ing]: Math.max(keep[ing] || 0, Object.entries(p).reduce((a, [n, k]) => a + Math.min(k, stock(bot, n)), 0)) }
+    }
+  }
   for (const c of crafts) {
     if (shouldStop && shouldStop()) break
     // how many crafts the ingredients allow, the build's own share of them left alone
@@ -553,19 +644,37 @@ async function makeCrafts (bot, crafts, { keep = {}, shouldStop } = {}) {
     for (const [ing, per] of Object.entries(c.per)) n = Math.min(n, Math.floor(Math.max(0, stock(bot, ing) - (keep[ing] || 0)) / per))
     if (n <= 0) continue
     for (const [ing, per] of Object.entries(c.per)) {
-      const short = per * n - held(bot, ing)
-      if (short > 0) await withdrawPool(bot, ing, short)
+      const short = per * n - (/_flower$/.test(ing) && CLASSES[ing] ? L.inv.items(bot).map(i => i.name).filter((k, i, a) => CLASSES[ing].test(k) && a.indexOf(k) === i).reduce((a, k) => a + plantSpare(bot, k, cells), 0) : held(bot, ing))
+      if (short > 0) await withdrawPool(bot, ing, short, cells)
     }
-    for (const [ing, per] of Object.entries(c.per)) n = Math.min(n, Math.floor(Math.max(0, held(bot, ing) - Math.max(0, (keep[ing] || 0) - banked(ing))) / per))
+    for (const [ing, per] of Object.entries(c.per)) n = Math.min(n, Math.floor(Math.max(0, held(bot, ing) - Math.max(0, (keep[ing] || 0) - banked(bot, ing))) / per))
     if (n <= 0) continue
-    made += await craftNode(bot, c.item, n, c.per, { shouldStop, keep })
+    made += await craftNode(bot, c.item, n, c.per, { shouldStop, keep, cells })
   }
   return made
 }
 
+// SPARE BARK AND STRIPPED WOOD of a species whose logs the plan is short of: what is held beyond the plan's own use of it makes
+// four planks a piece, as a log does. Two stripped_spruce_wood lay in the chest, no cell wanting them, while one
+// spruce_planks cell held the castle's way to 384 others and the nearest spruce tree stood 1400 off, 2026-12-22.
+// -> [{ name, n, planks }], never more than the planks the plan has to make
+function spareWood (plan, have) {
+  const out = []
+  if (!exactWood()) return out // (any wood does: no species is ever short for long)
+  for (const w of WOODS) {
+    if (!(plan.raw[w + '_log'] > 0)) continue
+    let want = plan.crafts.filter(c => c.item === w + '_planks').reduce((a, c) => a + c.crafts, 0)
+    for (const name of [`stripped_${w}_wood`, `${w}_wood`, `stripped_${w}_log`]) {
+      const n = Math.min(want, Math.max(0, have(name) - (plan.demand[name] || 0)))
+      if (n > 0) { out.push({ name, n, planks: w + '_planks' }); want -= n }
+    }
+  }
+  return out
+}
+
 // One plan node crafted n times from the pack. Classes resolve to real items here: planks from whichever logs
 // are held, a wooden form in whichever planks are held (one species at a time: a recipe takes one kind).
-async function craftNode (bot, node, n, per, { shouldStop, keep = {} } = {}) {
+async function craftNode (bot, node, n, per, { shouldStop, keep = {}, cells = {} } = {}) {
   const craft = L.craft; const inv = L.inv
   let done = 0
   if (node === 'planks') {
@@ -621,7 +730,7 @@ async function craftNode (bot, node, n, per, { shouldStop, keep = {} } = {}) {
     }
     return done
   }
-  return craft.craftTimes(bot, node, n, { shouldStop })
+  return craft.craftTimes(bot, node, n, { shouldStop, spareOf: Object.keys(per || {}).some(k => /_flower$/.test(k)) ? nm => plantSpare(bot, nm, cells) : null })
 }
 
 // The raw shortfall to go after next. The window's own shortfall first (what the builder is blocked on at the
@@ -636,13 +745,13 @@ async function craftNode (bot, node, n, per, { shouldStop, keep = {} } = {}) {
 // is 1). Ranked by one cell's cost alone, 2 birch leaves (1.5 a cell) beat 481 spruce logs: the round banked its haul, took
 // the shears and walked off for two decor cells while the band waited, 2026-10-06
 const TRIP_COST = 60
-function pickRaw (winRaw, totRaw, { blockedRaw = null, feasible = () => true, perCell = null } = {}) {
+function pickRaw (winRaw, totRaw, { blockedRaw = null, feasible = () => true, perCell = null, blind = () => false } = {}) { // (blind(raw): no place of it known - after all that have one)
   const cost = r => (totRaw[r] || winRaw[r] || 0) * rawCost(r)
   const per = r => (perCell && perCell[r] != null ? perCell[r] : Infinity)
   // (CELLS A TRIP BUYS PER EFFORT: the cells its shortfall stands for, over the trip's price plus the units' - the cheapest
   //  cells still come first, but a handful of them is worth a trip only as much as it unlocks)
   const rate = (list, r) => { const units = list[r] * rawCost(r); const cells = Number.isFinite(per(r)) && per(r) > 0 ? Math.max(1, units / per(r)) : list[r]; return cells / (TRIP_COST + units) }
-  const cands = (list, first, byCell) => Object.keys(list).filter(r => list[r] > 0 && feasible(r)).sort((a, b) => (first ? (b === first) - (a === first) : 0) || (byCell ? rate(list, b) - rate(list, a) : 0) || cost(b) - cost(a))
+  const cands = (list, first, byCell) => Object.keys(list).filter(r => list[r] > 0 && feasible(r)).sort((a, b) => (first ? (b === first) - (a === first) : 0) || blind(a) - blind(b) || (byCell ? rate(list, b) - rate(list, a) : 0) || cost(b) - cost(a))
   const w = cands(winRaw, blockedRaw, true)
   if (w.length) return { raw: w[0], short: winRaw[w[0]], why: 'the next layers' }
   const t = cands(totRaw)
@@ -650,8 +759,8 @@ function pickRaw (winRaw, totRaw, { blockedRaw = null, feasible = () => true, pe
   return null
 }
 
-module.exports = { spareWool, reservedSpecies, isReservedWood,
-  makePlanner, nodeOf, PREFER, RAW_COST, SMELT_INPUTS, CLASSES, WOODS, LOG_ANY, PLANKS_ANY, FUEL_ANY, RED_FLOWER, WOOD_FORM,
+module.exports = { SEED_KEEP, compostSpare, openedBy, spareWool, reservedSpecies, isReservedWood,
+  makePlanner, nodeOf, spareWood, PREFER, RAW_COST, SMELT_INPUTS, CLASSES, WOODS, LOG_ANY, PLANKS_ANY, FUEL_ANY, RED_FLOWER, WOOD_FORM,
   accepts, poolRe, hasRoute, unsourced, held, banked, stock, withdrawPool, planFor, scaffoldReserve, getPlanner, formFor, makeCrafts, craftNode, pickRaw,
-  resetPlanner, exactWood, speciesOf, wanted, wantedSet, rawCost, copperAlt, copperBase, woodFamilyAlt, flowerClassOf, DYE_PLANTS, COMPOSTABLE, COMPOST_PER_MEAL, STRIPPED_LOG, COLOURS
+  resetPlanner, exactWood, speciesOf, wanted, wantedSet, rawCost, takeCost, SPOT_HOLDS, copperAlt, copperBase, woodFamilyAlt, flowerClassOf, DYE_PLANTS, COMPOSTABLE, COMPOST_PER_MEAL, STRIPPED_LOG, COLOURS
 }

@@ -37,7 +37,7 @@ function walkModel (w, isC = () => false, { opens = false, avoid = null } = {}) 
   //  a route over one was no route to the walker; audit 2026-10-03)
   const topAt = (x, y, z) => isC(x, y, z) ? y + 1 : w.floorTop ? w.floorTop(x, y, z) : y + 1 // (a floor's real top, absolute)
   const hot = (x, y, z) => { const b = w.at(x, y, z); return !!b && /^(soul_)?campfire$|^magma_block$|(^|_)fire$/.test(b.name) }
-  const st = (x, y, z) => { if (hot(x, y - 1, z) || hot(x, y, z)) return false; if (!air(x, y, z) || !air(x, y + 1, z)) return false; if (avoid && avoid(x, y, z)) return false; if (isC(x, y - 1, z)) return true; const fb = w.at(x, y, z); if (fb && (/_door$/.test(fb.name) || w.isOpenTrapdoor(fb))) { const fl = w.at(x, y - 1, z); return !!fl && w.isSolid(fl) && !w.isOpenTrapdoor(fl) && !/_door$/.test(fl.name) && !(w.floorTop && w.floorTop(x, y - 1, z) > y - 1 + 1.01) } /* (never on a door nor a fence-high floor: world.standable's floor rule, the planner's) */ return w.standable(x, y, z) }
+  const st = (x, y, z) => { if (hot(x, y - 1, z) || hot(x, y, z)) return false; if (!air(x, y, z) || !air(x, y + 1, z)) return false; if (avoid && avoid(x, y, z)) return false; if (isC(x, y - 1, z)) return true; const fb = w.at(x, y, z); const over = w.isOpenTrapdoor(w.at(x, y + 1, z)) && (w.bodyPassable ? w.bodyPassable(fb) : w.isAirish(fb)) /* (AT THE HEAD, the feet free: a stair's step with an open shutter over it read as a wall, and the 361 cells behind it as a place with no way out - 30s walks, our own wall opened, 2026-12-24 20:43. A gate there is the wedge it always was) */; if (over || (fb && (/_door$/.test(fb.name) || w.isOpenTrapdoor(fb) || (/_fence_gate$/.test(fb.name) && fb.shapes && !fb.shapes.length)))) { /* (an OPEN GATE's cell too: walked through at the feet. It was crossed over its top, that no body stands on; audit) */ const fl = w.at(x, y - 1, z); return !!fl && require('./world').holdsBody(fl) && !/_door$/.test(fl.name) && !(w.floorTop && w.floorTop(x, y - 1, z) > y - 1 + 1.01) } /* (never on a door nor a fence-high floor: world.standable's floor rule, the planner's) */ return w.standable(x, y, z) }
   // (an open door's or trapdoor's plate by plateEdge - the planner's own model; a CLOSED door by its panel here)
   // (opens: a CLOSED door is a way through - the crossing opens it; an OPEN one's plate is an edge, as the planner's own
   //  panel rule has it. Both were free here: a leg ran past an open door's plate to the ladder behind it, the planner
@@ -49,9 +49,19 @@ function walkModel (w, isC = () => false, { opens = false, avoid = null } = {}) 
   // turned in, the 0.6 body met the plate's end at the cell's corner: the closet of open shutters behind the south
   // courtyard's door was a way in to the search, the body wedged at its plates walk after walk, two break-outs and a trap,
   // 2026-10-07. (A doorway's open door hangs along the passage: walked through as before)
-  const platesAt = (x, y, z) => { const out = []; for (const yy of [y, y + 1]) { if (isC(x, yy, z)) continue; const v = w.plateEdge(w.at(x, yy, z)); if (v) out.push(v) } return out }
+  // (NOT A LADDER'S HATCH - climb: its plate lies flat on the ladder's own wall, no end of it in the way of a body that comes on
+  //  from the front, as onto any ladder; the plate's own edge stays shut on the level (edgeShut). Refused, the shaft was a way up and never
+  //  down: the floor over it read "no walk off the build", and 21 of 23 blind walks off such floors failed, 2026-12-22. A step DOWN over the plate's back from a floor higher is let too, as over a ladder's; audit)
+  const platesAt = (x, y, z) => { const out = []; for (const yy of [y, y + 1]) { if (isC(x, yy, z) || climb(x, yy, z)) continue; const v = w.plateEdge(w.at(x, yy, z)); if (v) out.push(v) } return out }
   const along = (x, y, z, dx, dz) => platesAt(x, y, z).every(v => v[0] * dx + v[1] * dz === 0)
+  // (a carpet's two cells, one place - world.thinFloor: from the cell over it the level steps of its own cell too)
+  const thin = (x, y, z) => !isC(x, y, z) && !!w.thinFloor && w.thinFloor(w.at(x, y, z))
   const next = p => {
+    const out = steps(p)
+    if (thin(p.x, p.y - 1, p.z) && !isC(p.x, p.y - 2, p.z)) for (const n of steps({ x: p.x, y: p.y - 1, z: p.z }, true)) if (!out.some(o => o.x === n.x && o.y === n.y && o.z === n.z)) out.push(n)
+    return out
+  }
+  const steps = (p, level = false) => {
     const out = []
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const x = p.x + dx; const z = p.z + dz
@@ -60,9 +70,13 @@ function walkModel (w, isC = () => false, { opens = false, avoid = null } = {}) 
       if (!along(p.x, p.y, p.z, dx, dz)) continue // (out of a plate cell: along its plate only)
       // (a drop the planner takes: its landing BLOCK within maxDropDown (SAFE_DROP) of the feet - the feet two lower at most;
       //  three lower was 280 of the castle's walk-model steps the planner refuses, legs that never left; castlewalktest.js)
-      for (let dy = 1; dy >= -(w.SAFE_DROP - 1); dy--) {
+      // (TWO UP BY NAME, ONE BY THE BODY: a carpet on the block a step up - its stand is named the cell over the carpet, its top 1.06
+      //  over this floor, a jump and the planner's own step. Left out, a hole in a carpeted floor read as a place with no way out - "perched (1
+      //  cells)" in the window nook, the walker's 27s and 39s, 2026-12-23 15:08. The rise is judged below as every other's)
+      for (let dy = !level && thin(x, p.y + 1, z) ? 2 : 1; dy >= -(w.SAFE_DROP - 1); dy--) {
         const y = p.y + dy
-        if (dy === 1 && !air(p.x, p.y + 2, p.z)) continue // (a step up wants the head room to jump)
+        if (dy === 2 && !air(p.x, p.y + 2, p.z)) continue
+        if (dy === 1 && !air(p.x, p.y + 2, p.z) && !thin(x, p.y, z)) continue // (a step up wants the head room to jump - onto a carpet there is no jump)
         if (dy < 0) { let open = true; for (let yy = y + 2; yy <= p.y + 1; yy++) if (!air(x, yy, z)) open = false; if (!open) break } // (a drop wants its column open)
         if (!st(x, y, z)) continue
         if (!along(x, y, z, dx, dz)) break // (into a plate cell: along its plate only - nor any lower cell of that column)
@@ -72,6 +86,7 @@ function walkModel (w, isC = () => false, { opens = false, avoid = null } = {}) 
         out.push({ x, y, z }); break
       }
     }
+    if (level) return out
     // CLIMBING: a ladder column is gone up and down - the planner climbs it (mineflayer-pathfinder's climbables);
     // without it every floor served by the castle's ladders read as shut off (audit 2026-10-02)
     if (climb(p.x, p.y, p.z)) { // (a ladder at the feet - the planner's rule)

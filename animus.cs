@@ -1633,6 +1633,7 @@ class Animus : Form
                 if (bNeed != null) foreach (KeyValuePair<string, object> kv in bNeed) { if (bWait.Count >= 3) break; bWait.Add(kv.Value + " " + kv.Key); }
                 lkBuild.Text = "BUILD · " + S(bpr, "name").ToUpperInvariant().Replace('_', ' '); // (the name on the caption: the line keeps the numbers and the waits)
                 SetVal(lvBuild, bDone.ToString("0") + " / " + bTot.ToString("0") + " (" + (100.0 * bDone / bTot).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "%)" +
+                    (B(bpr, "outOfSight") ? (bpr.ContainsKey("countedMinutesAgo") && bpr["countedMinutesAgo"] != null ? " · as last seen" : " · not in sight yet") : "") +
                     (bDone >= bTot ? " · done" : bWait.Count > 0 ? " · needs " + string.Join(", ", bWait.ToArray()) : ""));
                 lvBuild.ForeColor = Txt;
                 buildFill.Frac = Math.Max(0, Math.Min(1, bDone / bTot)); buildFill.Fill = bDone >= bTot ? Green : Accent; buildFill.Invalidate();
@@ -3460,6 +3461,26 @@ class Animus : Form
         catch { return false; }
     }
 
+    // A PROGRESS BAR IS REDRAWN, NOT WRITTEN: `ollama pull` paints the same rows several times a second for minutes, and each
+    // repaint was a line of the activity log - in the wrong code page, so the bar was mojibake too. Terminal codes and the bar
+    // taken out, a download is said once every ten percent and any other line once.
+    static readonly Regex AnsiRx = new Regex("\\x1B\\[[0-9;?]*[A-Za-z]");
+    static readonly Regex PercentRx = new Regex("^(.*?):?\\s+(\\d{1,3})%(.*)$");
+    void SetupLine(string line, Dictionary<string, int> said)
+    {
+        if (line == null) return;
+        foreach (string part in AnsiRx.Replace(line, "\n").Split('\n', '\r'))
+        {
+            string t = Regex.Replace(part, "[\u2580-\u259F\u2800-\u28FF]+", " ").Trim();
+            if (t.Length == 0) continue;
+            Match m = PercentRx.Match(t);
+            string key = m.Success ? m.Groups[1].Value : t;
+            int step = m.Success ? int.Parse(m.Groups[2].Value) / 10 : 0;
+            lock (said) { int last; if (said.TryGetValue(key, out last) && last >= step) continue; said[key] = step; }
+            ChildLine("setup", m.Success ? key + ": " + m.Groups[2].Value + "%  " + Regex.Replace(m.Groups[3].Value, "\\s+", " ").Trim() : t);
+        }
+    }
+
     // Also headless: `npm install` and `ollama pull` used to flash up their own console.
     // Their output is the only progress the operator gets, so it goes to the activity log.
     int RunSync(string file, string args, string workDir) // (the exit code; -1 when it could not be run at all)
@@ -3471,8 +3492,10 @@ class Animus : Form
             psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
             Process p = new Process();
             p.StartInfo = psi;
-            p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { ChildLine("setup", e.Data); };
-            p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { ChildLine("setup", e.Data); };
+            psi.StandardOutputEncoding = Encoding.UTF8; psi.StandardErrorEncoding = Encoding.UTF8; // (npm's and ollama's own)
+            Dictionary<string, int> said = new Dictionary<string, int>();
+            p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { SetupLine(e.Data, said); };
+            p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { SetupLine(e.Data, said); };
             p.Start(); p.BeginOutputReadLine(); p.BeginErrorReadLine();
             p.WaitForExit();
             return p.ExitCode;

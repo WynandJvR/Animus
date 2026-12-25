@@ -56,13 +56,16 @@ try { bot._client.prependListener('held_item_slot', p => log('inv', `the server 
 // (the server's corrections come in bursts ~3s apart: a pin is over only after 5s with none - reset on the first free
 //  second, the 30s clock never ran out and a bot in its night bunker was held for 30 minutes, 2026-09-24)
 let pinnedSince = 0
+let pinnedAt = null // (where the clock began: a pin is ONE place)
 let freeSince = 0
 let pinUnsafeSaid = false
 setInterval(() => {
   try {
     // in a boat the physics is off by design (mineflayer stops it on mount; lib/boat.js drives the boat): no
     // physicsTick there is not paralysis, and body.js's "re-arm" (a dismount) would tip us out mid-crossing
-    if (bot.vehicle && require('./lib/boat').inBoat(bot)) return
+    // (AND IT IS NO PIN: the clock stood still for a crossing, neither run nor let go - the two short holds at its ends, 486 blocks apart, read as one of 84s; the relog came with the
+    //  boat being picked up, the login put the body under its hull, and it drowned there: 164 items, 2026-12-24 14:54)
+    if (bot.vehicle && require('./lib/boat').inBoat(bot)) { pinnedSince = 0; freeSince = 0; pinUnsafeSaid = false; return }
     body.check(bot)
     const pinned = body.pinned && body.pinned()
     if (!pinned) {
@@ -71,7 +74,7 @@ setInterval(() => {
       return
     }
     freeSince = 0
-    if (!pinnedSince) pinnedSince = Date.now()
+    if (!pinnedSince || !pinnedAt || pinnedAt.distanceTo(bot.entity.position) > 3) { pinnedSince = Date.now(); pinnedAt = bot.entity.position.clone(); pinUnsafeSaid = false }
     // (never mid-fall: a relog in the air lands the login where the server last held the body, the fall unfinished. Nothing
     //  else waits - a pinned body cannot flee a hostile nor climb out of lava or water, and a wait on those can last for good,
     //  the old freeze; lava and water argue for the relog sooner. Said once a pin, re-asked each second; audit)
@@ -149,6 +152,13 @@ function installSupportGuard () {
 }
 
 function installDigGuard () {
+  // (what comes onto the body and goes off it: said once, the evidence behind slow digs and slow steps)
+  const on = new Set(); const named = id => { const e = (bot.registry.effectsArray || []).find(x => x.id === id); return e ? e.name : 'effect ' + id }
+  bot.on('entityEffect', (e, f) => { if (e === bot.entity && !on.has(f.id + ':' + f.amplifier)) { on.add(f.id + ':' + f.amplifier); log('vital', `effect on me: ${named(f.id)} ${f.amplifier + 1}, ${Math.round(f.duration / 20)}s`) } })
+  bot.on('entityEffectEnd', (e, f) => { if (e === bot.entity) { for (const k of on) if (k.startsWith(f.id + ':')) on.delete(k); log('vital', `effect gone: ${named(f.id)}`) } })
+  // (A DEATH TAKES THEM OFF UNSAID: the server sends no word for each, and mineflayer keeps the body it had - the fatigue died with would have timed every dig after it 37 times too long, till a relog.
+  //  Through a portal the server tells what is still on, after this packet)
+  bot._client.on('respawn', () => { on.clear(); if (bot.entity) bot.entity.effects = {} })
   // mineflayer's digTime assumes enchants is an array; 1.21 tools break it
   // and prismarine-block reads the tool speed from block.material, which for ores in 1.21 names no
   // tool ("incorrect_for_wooden_tool"): a stone pickaxe on iron ore was timed bare-handed x5 = 22.5s.
@@ -166,6 +176,10 @@ function installDigGuard () {
     const m = held && held.name.match(/^([a-z]+)_(pickaxe|axe|shovel|hoe|sword)$/)
     if (m && ((kind && m[2] === kind) || (block.harvestTools && block.harvestTools[held.type]))) speed = TIER_SPEED[m[1]] || 1
     if (held && held.name === 'shears' && /_leaves$|cobweb|wool/.test(block.name)) speed = /cobweb/.test(block.name) ? 15 : /wool/.test(block.name) ? 5 : 15
+    // (WHAT IS ON THE BODY: an elder guardian's Mining Fatigue III, 5 minutes from a monument sailed past, digs at 0.3^3 - left out, every dig was finished 37 times too early and
+    //  put back by the server: a dirt block 6.9 s and cobblestone 27 s where 0.2 and 0.75 were told, 2026-12-24 16:07. Haste and a conduit speed it up, vanilla's formula)
+    const level = n => { const d = (bot.registry.effectsByName || {})[n]; const e = d && bot.entity.effects && bot.entity.effects[d.id]; return e ? e.amplifier + 1 : 0 }
+    speed *= (1 + 0.2 * Math.max(level('Haste'), level('ConduitPower'))) * 0.3 ** Math.min(4, level('MiningFatigue'))
     const canHarvest = !block.harvestTools || (held && block.harvestTools[held.type])
     let t = hardness * (canHarvest ? 1.5 : 5) / speed
     const eye = bot._getBlockAtEyeLevel && bot._getBlockAtEyeLevel()
@@ -197,8 +211,13 @@ function installCraftResultWait () {
   }
 }
 
+try { require('./lib/day').followAge(bot) } catch (e) { log('boot', 'day.followAge threw: ' + e.message) } // (before the first time packet)
+try { require('./lib/combat').learnDifficulty(bot, d => log('boot', `the server's difficulty: ${d}`)) } catch (e) { log('boot', 'learnDifficulty threw: ' + e.message) }
+try { require('./lib/riders').install(bot) } catch (e) { log('boot', 'riders.install threw: ' + e.message) } // (before the first spawn: mounts are told of once, as they come into view)
+
 bot.once('spawn', async () => {
   installDigGuard()
+  require('./lib/act').installServerDig(bot)
   installSupportGuard()
   // (installCraftResultWait is NOT installed: on 2x2 inventory crafts the server answers before
   // mineflayer listens, so waiting swallowed the update and every stick craft timed out. Crafts are
@@ -212,6 +231,9 @@ bot.once('spawn', async () => {
   reflex.install(bot)
   graves.install(bot)
   try { require('./lib/craters').install(bot) } catch (e) { log('craters', 'install threw: ' + e.message) }
+  try { require('./lib/litter').install(bot) } catch (e) { log('litter', 'install threw: ' + e.message) }
+  try { require('./lib/hand').install(bot) } catch (e) { log('hand', 'install threw: ' + e.message) }
+  try { require('./lib/pen').install(bot) } catch (e) { log('pen', 'install threw: ' + e.message) }
   try { require('./lib/day').install(bot) } catch (e) { log('boot', 'day.install threw: ' + e.message) }
   try { require('./lib/food').install(bot) } catch (e) { log('boot', 'food.install threw: ' + e.message) }
   commands = require('./lib/commands').make(bot, director)
@@ -275,7 +297,21 @@ bot.on('chat', async (from, message) => {
 const WRONG_VERSION_EXIT = 78
 let wrongVersion = null
 bot.on('kicked', r => { const s = (typeof r === 'string' ? r : JSON.stringify(r)).slice(0, 300); log('conn', 'kicked: ' + s); if (/outdated (client|server)/i.test(s)) wrongVersion = wrongVersion || s })
-bot.on('error', e => { log('conn', 'error: ' + e.message); if (/this server is version|outdated (client|server)/i.test(e.message || '')) wrongVersion = e.message })
+// A LOGIN THE ACCOUNT SERVICE REFUSES IS NO QUICK RECONNECT: after a server restart every login was "Failed to obtain
+// profile data" (the Minecraft services answering 403/401 to a sound Xbox sign-in) and the body came back for the next one
+// every 16 seconds - 216 an hour for five hours, hammering the service that had refused it (2026-11-16 05:20-10:06).
+// Out with the code the supervisor backs off on (run.js): minutes between tries, doubling, not seconds
+const AUTH_REFUSED_EXIT = 75
+let authRefused = false // (and 'end' after it is no fast reconnect, whichever of the two comes first - audit)
+bot.on('error', e => {
+  log('conn', 'error: ' + e.message)
+  if (/this server is version|outdated (client|server)/i.test(e.message || '')) wrongVersion = e.message
+  if (/Failed to obtain profile data|login_with_xbox|does the account own minecraft/i.test(e.message || '')) {
+    authRefused = true
+    log('conn', 'the Minecraft account service refused the login - leaving it alone a while before the next try (the supervisor backs off)')
+    setTimeout(() => process.exit(AUTH_REFUSED_EXIT), 1000)
+  }
+})
 bot.on('end', r => {
   if (wrongVersion || r === 'differentVersionError') {
     const why = `the server runs another Minecraft version than this bot is set to (${version}): ${String(wrongVersion || r).replace(/, please specify.*$/, '')} - set Version in Setup to the server's and press Start; not retrying`
@@ -284,7 +320,9 @@ bot.on('end', r => {
     setTimeout(() => process.exit(WRONG_VERSION_EXIT), 1000)
     return
   }
-  log('conn', 'disconnected: ' + r + ' - exiting so the supervisor restarts us'); setTimeout(() => process.exit(0), 1000)
+  // (the code read when the timer fires, not now: an 'end' before the refusal's 'error' still backs off - audit)
+  if (!authRefused) log('conn', 'disconnected: ' + r + ' - exiting so the supervisor restarts us')
+  setTimeout(() => process.exit(authRefused ? AUTH_REFUSED_EXIT : 0), 1000)
 })
 
 // event-loop lag: a stall here is a disconnect waiting to happen (keep-alives stop) - make it loud

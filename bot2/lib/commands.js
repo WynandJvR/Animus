@@ -10,7 +10,13 @@ const mem = require('./memory')
 const { log } = require('./log')
 
 const FLAG = require('path').join(__dirname, '..', 'paused.flag')
-function setFlag (on) { try { if (on) require('fs').writeFileSync(FLAG, new Date().toISOString()); else require('fs').unlinkSync(FLAG) } catch {} }
+// THE FLAG SAYS WHOSE HOLD IT IS: a name - a deploy's own, `pause <name>` - or nothing, the operator's. `resume <name>` lets go of that hold and of no other: every pause wrote the same
+//  flag, and a deploy's resume would have undone a stop of the operator's given while it held the bot; audit 2026-12-25. In the file, not in memory: the deploy restarts the bot in between.
+const HOLD_RE = /^[\w-]{1,60}$/
+// (null: no pause stands. '': the operator's - a flag that would not be read as well: never let go of by a name)
+function flagHolder () { try { const s = require('fs').readFileSync(FLAG, 'utf8').trim(); return HOLD_RE.test(s) ? s : '' } catch (e) { return e.code === 'ENOENT' ? null : '' } }
+let plainStop = false // (an operator's stop given to this program: it stands even where the flag would not be written over the name)
+function setFlag (on, name = '') { try { if (on) require('fs').writeFileSync(FLAG, name); else require('fs').unlinkSync(FLAG) } catch (e) { if (e.code !== 'ENOENT') log('op', `the pause flag would not be ${on ? 'written' : 'taken away'}: ${e.message}`) } }
 
 function make (bot, director) {
   const craft = require('./craft')
@@ -107,11 +113,19 @@ function make (bot, director) {
       // (and what is WORN and in the off-hand: the pack alone read "golden boots only" of a body in iron, 2026-10-06)
       case 'inventory': { const w = inv.wornArmor(bot); const off = bot.inventory.slots[45]; return (Object.entries(inv.counts(bot)).map(([k, v]) => `${k} x${v}`).join(', ') || 'empty') + ` | worn: ${['head', 'torso', 'legs', 'feet'].map(k => w[k] ? w[k].name : '-').join(', ')} (${inv.armorPoints(bot)} pts) | off-hand: ${off ? off.name : '-'}` }
       case 'decide': { const d = director.decide(); return `${d.name}: ${d.why}` }
-      case 'pause': resumeAfter = false; stopAsked = true; director.setPaused(true); move.stopMoving(bot); setFlag(true); return 'paused'
+      // (pause <name>: a hold with a name on it; on a bot already paused it changes nothing - that pause is somebody's)
+      case 'pause': {
+        if (a[0] && !HOLD_RE.test(a[0])) return 'pause [name] - a name is letters, digits, - and _'
+        if (a[0]) { const h = flagHolder(); if (h != null || (director.isPaused() && !running)) return `already paused${h ? ' by ' + h : ''} - nothing changed`
+          // (the name on the disk first: a hold nobody could let go of is none)
+          setFlag(true, a[0]); if (flagHolder() !== a[0]) return 'the pause flag would not be written - nothing changed' }
+        resumeAfter = false; stopAsked = true; director.setPaused(true); move.stopMoving(bot); plainStop = !a[0]; if (!a[0]) setFlag(true); return a[0] ? `paused by ${a[0]}` : 'paused'
+      }
       // (while an operator command runs the director stays held for it - two drivers on one body otherwise; exclusive
       //  lets it go at the command's end)
-      case 'resume': setFlag(false); stopAsked = false; if (running) { resumeAfter = true; return `resumed - once ${running} ends` } director.setPaused(false); return 'resumed'
-      case 'stop': resumeAfter = false; stopAsked = true; director.setPaused(true); move.stopMoving(bot); setFlag(true); return 'stopped (paused) - "resume" to continue'
+      case 'resume': if (a[0]) { const h = flagHolder(); if (h !== a[0] || plainStop) return h == null ? `not mine: ${a[0]} holds nothing - nothing changed` : `not mine: paused by ${h && !plainStop ? h : 'the operator'} - left stopped` }
+        setFlag(false); plainStop = false; stopAsked = false; if (running) { resumeAfter = true; return `resumed - once ${running} ends` } director.setPaused(false); return 'resumed'
+      case 'stop': plainStop = true; resumeAfter = false; stopAsked = true; director.setPaused(true); move.stopMoving(bot); setFlag(true); return 'stopped (paused) - "resume" to continue'
       // (a name that is no task changes nothing: it resumed a stopped bot on a typo; and not under a running operator
       //  command - two drivers on one body)
       case 'task': {
@@ -133,7 +147,7 @@ function make (bot, director) {
         // build job with its box saved whole under a name and cleared, the new far build set in the same step, so the director
         // settles a new home beside it; restored, the old base and its build are home again. Saved bases stay OURS to the
         // anti-grief guard (foreign.js) - their box, mine, furniture, bed and grounds (audit 2026-10-03)
-        const F = ['home', 'bed', 'hutPlan', 'hut', 'chests', 'chestContents', 'furnaces', 'tables', 'farm', 'orchard', 'pen', 'mine', 'bunker', 'spawnSetAt', 'shaftsToFill']
+        const F = ['home', 'bed', 'hutPlan', 'hut', 'chests', 'chestContents', 'furnaces', 'tables', 'farm', 'orchard', 'pen', 'cowPen', 'caneFarm', 'mine', 'bunker', 'spawnSetAt', 'shaftsToFill']
         const EMPTY = { chests: [], chestContents: {}, furnaces: [], tables: [] }
         const clone = v => v === undefined || v === null ? null : JSON.parse(JSON.stringify(v))
         const snap = async () => {
@@ -205,6 +219,49 @@ function make (bot, director) {
         const own = a[3] === 'own'
         return exclusive('dig', async () => { const b = world.at(bot, x, y, z); const ok = b ? await require('./act').digBlock(bot, b, { own }) : false; return `dig ${b ? b.name : '?'} at ${x},${y},${z}: ${ok ? 'done' : 'refused or failed'}` })
       }
+      case 'bonemeal': { // bonemeal x y z [n] - the operator's hand: up to n (1-8) bone meals from the pack on one block, and
+        // what it was and became - the orchard's saplings stood at stage 1 for weeks with not a tree grown (2026-11-16): a meal
+        // at stage 1 is the grow attempt itself, so a sapling that takes meals and stays one says the tree cannot grow there
+        const [x, y, z] = [0, 1, 2].map(i => num(i))
+        if (![x, y, z].every(Number.isFinite)) return 'bonemeal x y z [n]'
+        const n = Math.max(1, Math.min(8, num(3, 1)))
+        const said = b => { if (!b) return '?'; let p = ''; try { const pr = b.getProperties(); p = pr.stage != null ? `{stage ${pr.stage}}` : '' } catch {} return b.name + p }
+        return exclusive('bonemeal', async () => {
+          const act = require('./act'); const before = said(world.at(bot, x, y, z)); let used = 0
+          for (let i = 0; i < n; i++) {
+            const had = inv.count(bot, 'bone_meal'); if (had < 1) break
+            const b = world.at(bot, x, y, z); if (!b || !/_sapling$/.test(b.name)) break
+            if (!await act.useOn(bot, { x, y, z }, 'bone_meal', { accept: () => inv.count(bot, 'bone_meal') < had, allowZones: ['orchard'], timeoutMs: 20000 })) break
+            used++; await new Promise(r => setTimeout(r, 400))
+          }
+          const out = `bonemeal at ${x},${y},${z}: ${used} used (${inv.count(bot, 'bone_meal')} left), ${before} -> ${said(world.at(bot, x, y, z))} (${said(world.at(bot, x, y + 1, z))} over it)`
+          log('op', out); return out
+        })
+      }
+      case 'click': { // click x y z <item|hand> [up|down|north|south|east|west] [sneak|stand] [noshield] - the operator's hand: ONE use of the item on that block,
+        // from where I stand, and what came of it (the state, the tool's wear) - eight lit campfires took no shovel, 2026-12-25: which click the server takes is asked of it, not guessed
+        const [x, y, z] = [0, 1, 2].map(i => num(i)); const item = a[3]; const opt = a.slice(4)
+        if (![x, y, z].every(Number.isFinite) || !item) return 'click x y z <item|hand> [face] [sneak|stand] [noshield]'
+        const FACES = { up: [0, 1, 0], down: [0, -1, 0], north: [0, 0, -1], south: [0, 0, 1], east: [1, 0, 0], west: [-1, 0, 0] }
+        const f = FACES[opt.find(o => FACES[o]) || 'up']; const sneak = opt.includes('sneak'); const bare = opt.includes('noshield')
+        if (move.inForeign({ x, y, z })) return 'someone else\'s place'
+        return exclusive('click', async () => {
+          const act = require('./act'); const at = new Vec3(x, y, z); const b = bot.blockAt(at); if (!b || !act.reach(bot, at, 4.5)) return 'out of reach'
+          const said = q => { try { return q ? q.name + JSON.stringify(q.getProperties()) : '?' } catch { return '?' } }
+          const wear = () => { const h = bot.heldItem; return h ? `${h.name} used=${h.durabilityUsed || 0} n=${h.count}` : 'nothing' }
+          const it = item === 'hand' ? null : inv.items(bot).find(i => i.name === item); if (item !== 'hand' && !it) return `no ${item} in the pack`
+          const before = said(b); const letGo = require('./reflex').holdNoSneak(); const off = bare && inv.offhandShield(bot)
+          try {
+            if (off) await bot.unequip('off-hand')
+            if (it) await bot.equip(it, 'hand'); else if (bot.heldItem) await bot.unequip('hand')
+            const cur = new Vec3(0.5 + f[0] * 0.5, 0.5 + f[1] * 0.5, 0.5 + f[2] * 0.5); await bot.lookAt(at.plus(cur), true)
+            if (sneak) await act.sneakDown(bot); else { bot.setControlState('sneak', false); await act.ticks(bot, 3) }
+            const w0 = wear(); const down = bot.getControlState('sneak'); await bot.activateBlock(b, new Vec3(f[0], f[1], f[2]), cur); await act.sleep(900)
+            const out = `click ${item} on ${x},${y},${z} face ${f} sneak ${down} shield ${inv.offhandShield(bot)}: ${before} -> ${said(bot.blockAt(at))}; hand ${w0} -> ${wear()}`
+            log('op', out); return out
+          } finally { bot.setControlState('sneak', false); letGo(); if (off) await inv.equipShield(bot).catch(() => false) }
+        })
+      }
       case 'fillhole': { // fillhole x y z - queue a hole on the grounds to be capped at that level (director fillShaft)
         const [x, y, z] = [0, 1, 2].map(i => num(i))
         if (![x, y, z].every(Number.isFinite)) return 'fillhole x y z'
@@ -274,6 +331,10 @@ function make (bot, director) {
         const t = {}; const ex = []
         for (const b of build.unskippedObstructions(bot)) { if (world.LEAF_RE.test(b.name)) continue; t[b.name] = (t[b.name] || 0) + 1; if (ex.length < 30) ex.push(`${b.name}@${b.position.x},${b.position.y},${b.position.z}`) }
         return JSON.stringify({ tally: t, ex })
+      }
+      case 'scar': { // scar x y z kind [x y z kind ...] - ground of ours dug away, for the bot to put back (craters.js)
+        const l = []; for (let i = 0; i + 3 < a.length; i += 4) l.push({ x: num(i), y: num(i + 1), z: num(i + 2), was: String(a[i + 3]) })
+        return `${require('./craters').add(bot, l)} of ${l.length} listed to be put back`
       }
       case 'missing': {
         // missing - every unfinished cell of the build (what is there now), and filler/scaffold blocks
@@ -514,7 +575,7 @@ function make (bot, director) {
         // findb <regex> [dist] - positions and states of matching blocks
         const re = new RegExp(a[0] || '^stone$')
         const r = world.findBlocks(bot, re, { maxDistance: num(1, 64), count: 30 })
-        return r.map(b => { let p = ''; try { p = JSON.stringify(b.getProperties()) } catch {} ; return `${b.name}@${b.position.x},${b.position.y},${b.position.z}${p !== '{}' ? p : ''}` }).join(' | ') || 'none'
+        return r.map(b => { let p = ''; try { p = JSON.stringify(b.getProperties()) } catch {} ; if (/spawner/.test(b.name)) { p = `{${require('./mining').spawnerMob(b)}}` } return `${b.name}@${b.position.x},${b.position.y},${b.position.z}${p !== '{}' ? p : ''}` }).join(' | ') || 'none'
       }
       case 'bench': {
         // bench <regex> [dist] [count] - time one findBlocks scan on the live process
@@ -546,7 +607,7 @@ function make (bot, director) {
             return `${e.name}@${Math.round(e.position.distanceTo(me))} ${named} raw=${JSON.stringify(md.slice(14, 20))}`
           }).join('\n')
         }
-        return Object.values(bot.entities).filter(e => e !== bot.entity && e.position && e.position.distanceTo(me) < 32).map(e => `${e.name}@${Math.round(e.position.distanceTo(me))}`).join(', ')
+        return Object.values(bot.entities).filter(e => e !== bot.entity && e.position && e.position.distanceTo(me) < 32).map(e => `${e.name}@${Math.round(e.position.distanceTo(me))} ${e.position.x.toFixed(1)},${e.position.y.toFixed(1)},${e.position.z.toFixed(1)}`).join(', ')
       }
       case 'look': case 'scan': return 'ok'
       default: return `unknown command "${cmd}" - try help`

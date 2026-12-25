@@ -5,7 +5,7 @@ const world = require('./world')
 const TIERS = ['wooden', 'stone', 'iron', 'golden', 'diamond', 'netherite']
 const TIER_RANK = { wooden: 1, golden: 1, stone: 2, iron: 3, diamond: 4, netherite: 5 }
 // Foods worth eating, best first (restores a lot / high saturation). Risky foods excluded.
-const GOOD_FOOD = ['golden_carrot', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_salmon', 'baked_potato', 'cooked_chicken', 'cooked_rabbit', 'cooked_cod', 'bread', 'rabbit_stew', 'mushroom_stew', 'beetroot_soup', 'pumpkin_pie', 'apple', 'carrot', 'melon_slice', 'sweet_berries', 'glow_berries', 'cookie', 'dried_kelp', 'beetroot', 'potato']
+const GOOD_FOOD = ['golden_carrot', 'cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_salmon', 'baked_potato', 'cooked_chicken', 'cooked_rabbit', 'cooked_cod', 'bread', 'rabbit_stew', 'mushroom_stew', 'beetroot_soup', 'pumpkin_pie', 'apple', 'carrot', 'melon_slice', 'sweet_berries', 'glow_berries', 'cookie', 'beetroot', 'potato']
 const RAW_FOOD = ['beef', 'porkchop', 'mutton', 'rabbit', 'cod', 'salmon', 'chicken']
 const COOKED_OF = { beef: 'cooked_beef', porkchop: 'cooked_porkchop', mutton: 'cooked_mutton', rabbit: 'cooked_rabbit', cod: 'cooked_cod', salmon: 'cooked_salmon', chicken: 'cooked_chicken', potato: 'baked_potato' }
 const DESPERATE_FOOD = ['beef', 'porkchop', 'mutton', 'rabbit', 'cod', 'salmon', 'rotten_flesh', 'chicken']
@@ -20,6 +20,8 @@ function count (bot, what) {
 }
 function has (bot, what, n = 1) { return count(bot, what) >= n }
 function counts (bot) { const c = {}; for (const it of items(bot)) c[it.name] = (c[it.name] || 0) + it.count; return c }
+// one more of it fits: a free slot, or a stack of it with room
+function fits (bot, name) { return freeSlots(bot) > 0 || items(bot).some(i => i.name === name && i.count < (i.stackSize || 64)) }
 function freeSlots (bot) { try { return bot.inventory.emptySlotCount() } catch { return 0 } }
 
 function tierOf (name) { const t = String(name).split('_')[0]; return TIER_RANK[t] || 0 }
@@ -33,14 +35,71 @@ function durabilityLeft (bot, it) {
 }
 
 // Best tool of a kind ('pickaxe'|'axe'|'shovel'|'sword'|'hoe') with durability > minLeft.
+// A SERVER PLUGIN'S WAND: an item the server takes for its own use on a block click or a dig - the click never reaches the
+// block. WorldEdit's wand is a wooden axe: holding one, every chest stayed shut (35 in a row, 20s each, "Second position
+// set" in the chat for each) and every log stood ("First position set" per chop, the tree never cut), and the tools a death
+// had cost could not be made from the bank, 2026-11-16 02:57-03:13. Learned from the server's own reply (reflex.js), kept
+// in memory: never a tool, never in the hand for a click or a dig
+function wands () { try { return require('./memory').get().wands || [] } catch { return [] } }
+function isWand (name) { return !!name && wands().includes(name) }
+// (TWICE, the same name, before it is kept: a wand is never a tool again, so a wrong name - a dig's pickaxe taken for the
+//  click's wand - would end mining for good; the live case gave 71 replies, so a second costs one more click; audit F107-1)
+const wandSeen = new Map()
+function noteWand (name, why) {
+  if (!name || isWand(name)) return false
+  const n = (wandSeen.get(name) || 0) + 1; wandSeen.set(name, n)
+  if (n < 2) return false
+  try { require('./memory').update(m => { m.wands = (m.wands || []).concat(name) }) } catch { return false }
+  require('./log').log('inv', `the ${name} is a server wand here ("${String(why).slice(0, 60)}" on its click) - never a tool, never in the hand for a click or a dig`)
+  return true
+}
 function bestTool (bot, kind, minLeft = 2) {
   let best = null
   for (const it of items(bot)) {
     if (!it.name.endsWith('_' + kind)) continue
+    if (isWand(it.name)) continue
     if (durabilityLeft(bot, it) <= minLeft) continue
     if (!best || tierOf(it.name) > tierOf(best.name)) best = it
   }
   return best
+}
+// THE STONE PICKAXE DOES THE STONE, the iron (diamond) one is kept for what only it takes - as a player does. The fastest was
+// taken for everything: the iron pickaxe made for the diamonds went on 96 steps of stair through plain stone and wore out in
+// ten minutes, the diamonds not begun, 2026-12-23 01:49-01:59. The stone one for this block, or null: none, or it drops nothing with it
+function workPick (bot, block = null, minLeft = 0) {
+  const ids = block && block.harvestTools ? block.harvestTools : null
+  return items(bot).find(i => i.name === 'stone_pickaxe' && !isWand(i.name) && durabilityLeft(bot, i) > minLeft && (!ids || ids[i.type])) || null
+}
+// (the planner's own choice, for its digs and their price: the same rule)
+// AND NO TOOL WORN FOR NOTHING: the fastest alone took the sword through leaves for a tenth of a second each, two of its uses a block - an iron sword gone in three days' walk through woods,
+// 1900 blocks from home, 2026-12-24 14:24 - and where every tool was as slow as the hand, the first in the pack. The sword digs where it saves a second (a cobweb, bamboo); what the hand does as fast, a thing that does not wear does
+const SWORD_SAVES = 1000 // ms a block
+const SPARED = /_sword$|^shears$/ // (the shears the same: a leaf is a tenth of a second to them too, and a pair is two iron for the fern and the nest; audit)
+const WEARS = /_(sword|pickaxe|axe|shovel|hoe)$|^(shears|bow|crossbow|trident|mace|shield|fishing_rod|flint_and_steel)$/
+function unworn (bot, block, tool) {
+  if (!tool || !block || !WEARS.test(tool.name)) return tool
+  const ms = t => block.digTime(t ? t.type : null, false, false, false, [], (bot.entity && bot.entity.effects) || {})
+  let pick = tool; let took = ms(tool)
+  if (SPARED.test(tool.name)) {
+    let next = null; let least = ms(null)
+    for (const i of items(bot)) { if (SPARED.test(i.name) || isWand(i.name)) continue; const t = ms(i); if (t < least) { least = t; next = i } }
+    if (least - took >= SWORD_SAVES) return tool
+    pick = next; took = least
+  }
+  return pick && took < ms(null) ? pick : items(bot).find(i => !WEARS.test(i.name) && !/_bucket$/.test(i.name) && !isWand(i.name) && ms(i) <= took) || null
+}
+function planTools (bot) {
+  const pf = bot.pathfinder; if (!pf || !pf.bestHarvestTool || pf.bestHarvestTool.kept) return
+  const fastest = pf.bestHarvestTool
+  pf.bestHarvestTool = block => { const t = unworn(bot, block, fastest(block)); return t && t.name.endsWith('_pickaxe') && tierOf(t.name) > 2 ? workPick(bot, block) || t : t }
+  pf.bestHarvestTool.kept = true
+  // (A TOOL WORN OUT IS SAID: a sword and a shovel were gone 1900 blocks out and nothing told what took them, 2026-12-24 14:24; audit)
+  try {
+    bot.inventory.on('updateSlot', (slot, was, now) => {
+      if (now || !was || !WEARS.test(was.name)) return
+      const left = durabilityLeft(bot, was); if (left <= 3) require('./log').log('inv', `the ${was.name} left slot ${slot} with ${left} uses left on it - worn out (or moved)`)
+    })
+  } catch {}
 }
 function toolTier (bot, kind) { const t = bestTool(bot, kind); if (!t) wearSkipSay(bot, kind, 'counted in the kit'); return t ? tierOf(t.name) : 0 }
 // (a tool of the kind IN the pack, none counted - said with what its wear reads, once a minute a tool: the dig's skip (andesite dug
@@ -87,6 +146,7 @@ async function equipFor (bot, block) {
   // use a tool until it breaks - low durability is a reason to craft a spare, not to dig bare-handed
   let tool = kind ? bestTool(bot, kind, 0) : null
   if (!tool && kind === 'hoe') tool = null
+  if (tool && kind === 'pickaxe' && tierOf(tool.name) > 2) tool = workPick(bot, block) || tool
   // (A TOOL OF THE KIND IN THE PACK AND NONE TAKEN - said with what its wear reads: andesite dug bare twelve times running,
   //  a stone pickaxe in the pack, +2 of 293, 2026-11-15 01:28. Evidence only, once a minute a tool)
   if (!tool && kind) wearSkipSay(bot, kind, 'taken for ' + block.name)
@@ -126,7 +186,7 @@ async function equipWeapon (bot) {
 }
 
 const ARMOR_SLOTS = { head: 'helmet', torso: 'chestplate', legs: 'leggings', feet: 'boots' }
-const ARMOR_RANK = { leather: 1, golden: 2, chainmail: 3, iron: 4, diamond: 5, netherite: 6, turtle: 2 }
+const ARMOR_RANK = { leather: 1, copper: 1.5, golden: 2, /* (copper: 10 points a set, between leather's 7 and gold's 11; with no rank it was under leather - never worn over it, and banked; audit) */ chainmail: 3, iron: 4, diamond: 5, netherite: 6, turtle: 2 }
 function wornArmor (bot) {
   const out = {}
   for (const slot of Object.keys(ARMOR_SLOTS)) {
@@ -141,7 +201,9 @@ function offhandShield (bot) { try { const it = bot.inventory.slots[45]; return 
 // precedence over tilling and path making", the 26.3 changelog): the block is sent back unchanged, the tool unworn - every
 // hoe click on the farm's grass since the server went to 26.3, 21 cells bare, 25s a round, 2026-11-14. A player shift-clicks.
 // ONE rule for every tool's use on a block (act.useOn, the farm's own click)
-function shieldTakesClick (bot, itemName) { return !!itemName && /_(axe|hoe|shovel)$/.test(itemName) && offhandShield(bot) }
+// (NOT ON A CAMPFIRE: putting it out is the campfire's own use, and a sneaking click skips the block's own - eight of them clicked 24 times sneaking, not one out, the shovel unworn;
+//  standing, the shield worn, each at the first click, 2026-12-25 01:18)
+function shieldTakesClick (bot, itemName, block = null) { return !!itemName && /_(axe|hoe|shovel)$/.test(itemName) && !(block && /campfire$/.test(block.name)) && offhandShield(bot) }
 function hasShield (bot) { return offhandShield(bot) || items(bot).some(i => i.name === 'shield') }
 async function equipShield (bot) {
   if (offhandShield(bot)) return true
@@ -151,7 +213,7 @@ async function equipShield (bot) {
 }
 function armorPieces (bot) { return Object.values(wornArmor(bot)).filter(Boolean).length }
 // Vanilla defence points of a worn piece, by material and slot.
-const ARMOR_POINTS = { leather: [1, 3, 2, 1], golden: [2, 5, 3, 1], chainmail: [2, 5, 4, 1], iron: [2, 6, 5, 2], diamond: [3, 8, 6, 3], netherite: [3, 8, 6, 3], turtle: [2, 0, 0, 0] }
+const ARMOR_POINTS = { leather: [1, 3, 2, 1], copper: [2, 4, 3, 1], golden: [2, 5, 3, 1], chainmail: [2, 5, 4, 1], iron: [2, 6, 5, 2], diamond: [3, 8, 6, 3], netherite: [3, 8, 6, 3], turtle: [2, 0, 0, 0] }
 function armorPoints (bot) {
   let n = 0
   const w = wornArmor(bot)
@@ -164,7 +226,7 @@ const REGEN_FOOD = 18
 // beach was capped with the sand the bot was carrying; the cap dropped onto its head and it suffocated in its own
 // hole (2026-09-23). (Wood only where the caller allows it: planks are the build's.)
 const SHELTER_RE = /^(dirt|coarse_dirt|grass_block|cobblestone|andesite|diorite|granite|tuff|cobbled_deepslate|netherrack|stone)$/
-function shelterBlock (bot, { wood = false } = {}) { return items(bot).find(i => SHELTER_RE.test(i.name) || (wood && /_(planks|log)$/.test(i.name))) || null }
+function shelterBlock (bot, { wood = false } = {}) { return items(bot).find(i => SHELTER_RE.test(i.name)) || (wood && (items(bot).find(i => /_planks$/.test(i.name)) || items(bot).find(i => /_log$/.test(i.name)))) || null } // (wood: with no earth in hand; a plank before a log, which is four)
 // the pack's armour pieces that outrank what their slot wears, as one key ('' = none)
 function betterArmorInPack (bot) {
   const worn = wornArmor(bot)
@@ -174,6 +236,11 @@ function betterArmorInPack (bot) {
     for (const i of items(bot)) if ((i.name.endsWith('_' + suffix) || (slot === 'head' && i.name === 'turtle_helmet')) && (ARMOR_RANK[i.name.split('_')[0]] || 0) > curRank) { out.push(i.name); break }
   }
   return out.join(',')
+}
+// a piece in the pack worse than what is worn on its place (one as good stays: the spare)
+function outworn (bot, name) {
+  const slot = Object.keys(ARMOR_SLOTS).find(s => name.endsWith('_' + ARMOR_SLOTS[s])); const cur = slot && wornArmor(bot)[slot]
+  return !!cur && (ARMOR_RANK[cur.name.split('_')[0]] || 0) > (ARMOR_RANK[name.split('_')[0]] || 0)
 }
 async function wearBestArmor (bot) {
   let changed = 0
@@ -226,8 +293,11 @@ const JUNK = /^(raw_copper|raw_gold|redstone|lapis_lazuli|rotten_flesh|poisonous
 // spare beside a tool that does not (base.keepCount) - ONE number: kept lower, the check crafted a new tool the deposit then
 // banked, round after round (audit 2026-10-07)
 const TOOL_JOB_USES = 32
-module.exports = { heldCheck, SAFE_RAW, TOOL_JOB_USES,
+// (A PICKAXE'S JOB IS A BUILD STEP'S, and the ways up the castle come down by it: 81 digs in the longest of 35 steps, 22 in the middle one, 2026-12-23. Asked for 32, it
+//  was down to 17 with a third of the day left and the step went home for a new one)
+const jobUsesOf = kind => kind === 'pickaxe' ? 80 : TOOL_JOB_USES
+module.exports = { fits, workPick, planTools, heldCheck, SAFE_RAW, TOOL_JOB_USES, jobUsesOf,
   TIERS, TIER_RANK, GOOD_FOOD, RAW_FOOD, COOKED_OF, JUNK, ARMOR_SLOTS,
-  items, count, has, counts, freeSlots, tierOf, durabilityLeft, bestTool, toolTier, toolKindFor, equipFor, canHarvest,
-  bestWeapon, equipWeapon, wornArmor, armorPieces, armorPoints, REGEN_FOOD, shelterBlock, betterArmorInPack, wearBestArmor, offhandShield, shieldTakesClick, hasShield, equipShield, foodItems, foodPoints, rawFoodCount
+  items, count, has, counts, freeSlots, tierOf, durabilityLeft, bestTool, toolTier, wands, isWand, noteWand, toolKindFor, equipFor, canHarvest,
+  bestWeapon, equipWeapon, wornArmor, outworn, armorPieces, armorPoints, REGEN_FOOD, shelterBlock, betterArmorInPack, wearBestArmor, offhandShield, shieldTakesClick, hasShield, equipShield, foodItems, foodPoints, rawFoodCount
 }

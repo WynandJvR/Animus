@@ -8,6 +8,7 @@
 // smelt, food), no target picked in it (gather, mining, clay), and a bot standing in one walks out before anything else
 // (director: leaveForeign), on its legs alone. A lone torch or one chest is no base: the score needs a few signs
 // together. Villages, igloos, a dungeon with two chests count - a player does not quarry those either.
+const { Vec3 } = require('vec3')
 const world = require('./world')
 const mem = require('./memory')
 const { log } = require('./log')
@@ -117,6 +118,59 @@ function noteOwn (p, name) {
   mem.set('ownMarks', l)
 }
 
+// AN ABANDONED MINESHAFT IS NOBODY'S: the game hangs its own torches there, each on the middle plank of a support beam - planks across,
+// a fence post under each end. 27 of them read as someone's place 90b from home, and 395 cobwebs in it - the build 101 string short - were
+// never touched, 2026-12-23. A place is a mineshaft's only when EVERY sign in it is such a torch and cobwebs hang there: nobody can
+// craft or place a web without having cut it, and one table, chest or torch of another kind makes the whole of it someone's, as before
+const BEAM_BACK = { north: [0, 1], south: [0, -1], west: [1, 0], east: [-1, 0] }
+const SHAFT_WEBS = 3
+// (what the game never puts in a mineshaft and is no sign by itself: a hand has been at work there; audit)
+const SHAFT_HAND_RE = /shulker_box$|^(hopper|dropper|dispenser|ladder|scaffolding|campfire|soul_campfire|bookshelf|redstone_wire|repeater|comparator|lever|piston|sticky_piston|powered_rail|detector_rail|activator_rail|composter|jukebox|note_block|item_frame)$|_wool$|_concrete$|_button$|_pressure_plate$|^stone_bricks$|^bricks$/
+function shaftTorch (q) {
+  if (q.name !== 'wall_torch') return false
+  const t = world.at(bot, q.x, q.y, q.z); let f = null; try { f = t && t.name === 'wall_torch' && t.getProperties().facing } catch {}
+  const d = BEAM_BACK[f]; if (!d) return false
+  const px = q.x + d[0]; const pz = q.z + d[1]; const nm = (x, y, z) => { const b = world.at(bot, x, y, z); return b ? b.name : null }
+  const wood = /^(oak|dark_oak)_planks$/.exec(nm(px, q.y, pz) || ''); if (!wood) return false
+  const sx = d[1] ? 1 : 0; const sz = d[0] ? 1 : 0
+  return [-1, 1].every(s => nm(px + s * sx, q.y, pz + s * sz) === wood[0] && nm(px + s * sx, q.y - 1, pz + s * sz) === wood[1] + '_fence')
+}
+// (ROUND ITS SIGNS AS FAR AS ONE LINKS, not only the torches that hang together: one chest or bed 17 off scores no place of its own, and
+//  the shaft round it was freed with it in the middle; audit)
+const shaftRound = b => ({ x1: b.sx1 - LINK, x2: b.sx2 + LINK, y1: b.sy1 - LINK, y2: b.sy2 + LINK, z1: b.sz1 - LINK, z2: b.sz2 + LINK })
+const shaftKey = b => `${b.sx1},${b.sy1},${b.sz1},${b.sx2},${b.sy2},${b.sz2}`
+// The whole of it looked at, wherever we stand: true, false, or null - part of its ground not loaded, no verdict
+async function shaftLook (b) {
+  const a = shaftRound(b)
+  for (let x = a.x1; ; x = Math.min(a.x2, x + 16)) { for (let z = a.z1; ; z = Math.min(a.z2, z + 16)) { if (!world.at(bot, x, b.sy1, z)) return null; if (z >= a.z2) break } if (x >= a.x2) break }
+  const c = new Vec3((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2, (a.z1 + a.z2) / 2); const maxDistance = Math.ceil(Math.hypot(a.x2 - c.x, a.y2 - c.y, a.z2 - c.z))
+  const look = async (re, count, box) => (await world.scanBlocks(bot, re, { point: c, maxDistance, count, filter: q => inBox(q.position, box) })).filter(q => inBox(q.position, box))
+  const l = await look(MARK_RE, 1500, a); if (l.length >= 1500) return false // (more than the look can hold: not judged by a part)
+  const marks = l.map(q => ({ x: q.position.x, y: q.position.y, z: q.position.z, name: q.name })).filter(q => !oursByRecord(q)) // (a torch of our own hung in it since is no one else's either)
+  if (!marks.length || !marks.every(shaftTorch)) return false
+  if ((await look(SHAFT_HAND_RE, 1, a)).length) return false
+  // (webs seen there once are enough: the ones we cut ourselves must not make it someone's with us in it)
+  const k = shaftKey(b); if (shaftWebbed.has(k)) return true
+  if ((await look(/^cobweb$/, SHAFT_WEBS, boxOf(b))).length < SHAFT_WEBS) return false
+  if (shaftWebbed.size > 200) shaftWebbed.clear()
+  shaftWebbed.add(k); return true
+}
+const shaftWebbed = new Set(); const shaftSaid = new Set()
+// A place in sight, at every look: a chest or a hopper set down there since makes it someone's at once
+// (not loaded whole: someone's until it is - then the record's own look below)
+async function shaftInSight (f, marks) {
+  const a = shaftRound(f); if (!marks.filter(q => inBox(q, a)).every(shaftTorch)) return false // (the cheap half first)
+  return await shaftLook(f) === true
+}
+// A place on record by its lights alone, from before this rule: looked at whole, with all its ground loaded, and forgotten if it is a
+// mineshaft's - a sphere round the body never holds one 60 wide, so "seen whole" never came. Each once a session
+const shaftJudged = new Set()
+async function shaftOnRecord (b) {
+  if (b.sx1 == null || b.score !== b.signs || shaftJudged.has(shaftKey(b))) return false
+  const v = await shaftLook(b); if (v == null) return false
+  shaftJudged.add(shaftKey(b)); return v
+}
+
 // The signs in sight, grouped into places: [{x1..z2 (the box), sx1..sz2 (the signs' own extent), score, signs}]
 // (pure: offline tests)
 function cluster (marks) {
@@ -174,20 +228,24 @@ async function scan () {
     const found = await world.scanBlocks(bot, MARK_RE, { maxDistance: SCAN_R, count: 1500 })
     const marks = found.filter(b => !ours(b.position, before)).map(b => ({ x: b.position.x, y: b.position.y, z: b.position.z, name: b.name }))
     await new Promise(r => setImmediate(r)) // (the event loop back between the filter and the clustering: body first)
-    const fresh = cluster(marks).filter(f => !overOurs(f))
+    const fresh = []; const shafts = []
+    const respawnIn = b => (mem.get().respawnedAt || []).some(q => q.x >= b.x1 - 16 && q.x <= b.x2 + 16 && q.z >= b.z1 - 16 && q.z <= b.z2 + 16)
+    for (const f of cluster(marks).filter(q => !overOurs(q))) (!respawnIn(f) && await shaftInSight(f, marks) ? shafts : fresh).push(f) // (never a place we respawned in; audit)
     let next = []
     for (const b of before) {
       // (far from home and from us: never walked again - dropped by distance, so covers() stays a short list; audit)
       const h = mem.get().home; const cxz = { x: (b.x1 + b.x2) / 2, z: (b.z1 + b.z2) / 2 }
       // (never a place we have respawned in: a bed of ours in their base - the one place that must be known at a respawn,
       //  before its chunks are even loaded; audit)
-      const respawned = (mem.get().respawnedAt || []).some(q => q.x >= b.x1 - 16 && q.x <= b.x2 + 16 && q.z >= b.z1 - 16 && q.z <= b.z2 + 16)
+      const respawned = respawnIn(b)
       if (!respawned && Math.hypot(cxz.x - me.x, cxz.z - me.z) > FAR && (!h || Math.hypot(cxz.x - h.x, cxz.z - h.z) > FAR)) continue
       if (overOurs(b)) { log('foreign', `the place at ${fmtBox(b)} lies over my own home or build - not someone else's, forgotten`); continue }
       // (seen whole now and no sign left in it: gone - torn down, or never a base)
       if (seenWhole(b, me) && !fresh.some(f => overlap(f, b))) { log('foreign', `the place at ${fmtBox(b)} has no signs left - forgotten`); continue }
+      if (!respawned && !fresh.some(f => overlap(f, b)) && await shaftOnRecord(b)) { log('foreign', `the place at ${fmtBox(b)} is an abandoned mineshaft: every sign in it a torch on its own support beams, cobwebs about - nobody's, forgotten`); continue }
       next.push(b)
     }
+    for (const f of shafts) if (!shaftSaid.has(fmtBox(f)) && shaftSaid.size < 200) { shaftSaid.add(fmtBox(f)); log('foreign', `an abandoned mineshaft at ${fmtBox(f)}: ${f.signs} torches on its own support beams, cobwebs about - nobody's`) }
     for (const f of fresh) {
       const olds = next.filter(b => overlap(f, b))
       if (!olds.length) log('foreign', `someone else's place at ${fmtBox(f)}: ${f.signs} signs of a player's hand, score ${f.score} - not a block of it broken or placed`)
@@ -349,4 +407,4 @@ function notePlaced (pos) { if (placedHook) placedHook(pos) }
 // before the look - a far place was forgotten by distance, and the first task dug before the scan ran; 10s at most)
 function looked () { return doneFrom > spawnedAt || Date.now() - spawnedAt > 15000 }
 
-module.exports = { pruneOurs, forgetAt, noteOwn, climbingOut, notePlaced, looked, start, scan, covers, near, ours, cluster, union, seenWhole, leave, MARK_RE, PAD, HOME_GROUNDS }
+module.exports = { boxes, pruneOurs, forgetAt, noteOwn, climbingOut, notePlaced, looked, start, scan, covers, near, ours, cluster, union, seenWhole, leave, MARK_RE, PAD, HOME_GROUNDS }

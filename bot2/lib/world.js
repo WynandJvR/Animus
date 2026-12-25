@@ -8,7 +8,8 @@ function data (bot) { if (!mcData) mcData = require('minecraft-data')(bot.versio
 
 const WATER_RE = /^(water|flowing_water|bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/
 const LAVA_RE = /^(lava|flowing_lava)$/
-const DANGER_FLOOR_RE = /^(magma_block|campfire|soul_campfire|fire|soul_fire|sweet_berry_bush|cactus|powder_snow|pointed_dripstone|wither_rose)$/
+// (a big dripleaf: it holds a body half a second, tips, and drops it into the pool it grows in)
+const DANGER_FLOOR_RE = /^(big_dripleaf|magma_block|campfire|soul_campfire|fire|soul_fire|sweet_berry_bush|cactus|powder_snow|pointed_dripstone|wither_rose)$/
 // (what burns stood on or in - the hot-floor reflex; and what hurts to brush against as well - the diagonal step's corners.
 //  One pair of lists for both: they must agree; 2026-09-30 audit)
 const HOT_RE = /^(campfire|soul_campfire|magma_block|fire|soul_fire|wither_rose)$/
@@ -28,6 +29,21 @@ const LEAF_RE = /_leaves$/
 const LANTERN_RE = /^(?!jack_o_|sea_)(\w+_)?lantern$/
 const FURNITURE_RE = new RegExp('(chest|furnace|crafting_table|_door|_bed|barrel|torch|smoker|anvil|blast_furnace|loom|lectern|composter)$|' + LANTERN_RE.source)
 const NATURAL_RE = /^(dirt|coarse_dirt|rooted_dirt|grass_block|podzol|mycelium|mud|clay|gravel|sand|red_sand|sandstone|red_sandstone|stone|cobblestone|mossy_cobblestone|deepslate|cobbled_deepslate|tuff|calcite|granite|diorite|andesite|dripstone_block|snow|snow_block|ice|packed_ice|netherrack|soul_sand|soul_soil|basalt|blackstone|terracotta|[a-z_]*_terracotta|.*_ore|raw_[a-z]*_block|amethyst_block|budding_amethyst|moss_block|short_grass|tall_grass|fern|large_fern|dead_bush|leaf_litter|.*_leaves|(?!stripped_)[a-z_]*_log|(?!stripped_)[a-z_]*_wood|mangrove_roots|muddy_mangrove_roots|smooth_basalt|glow_lichen|vine|hanging_roots|big_dripleaf|small_dripleaf|pointed_dripstone|sculk|sculk_vein|infested_.*|dandelion|poppy|.*_tulip|azure_bluet|oxeye_daisy|cornflower|lily_of_the_valley|allium|blue_orchid|sunflower|lilac|rose_bush|peony|pink_petals|brown_mushroom|red_mushroom|sweet_berry_bush|pumpkin|melon|bamboo|sugar_cane|cactus|seagrass|kelp|kelp_plant|firefly_bush|bush|cactus_flower|short_dry_grass|tall_dry_grass|wildflowers)$/
+
+// A HUGE MUSHROOM'S BLOCK AS IT GREW: its underside shows pores (down false). One laid by hand shows skin there, unless it lies on another of its own - so of a laid stack
+// the lowest gives it away. (A mushroom grown with a player's meal reads as wild: no block tells that; audit 318)
+const HUGE_MUSHROOM_RE = /^((red|brown)_mushroom_block|mushroom_stem)$/
+function grownMushroom (b) { if (!b || !HUGE_MUSHROOM_RE.test(b.name)) return false; try { return String(b.getProperties().down) === 'false' } catch { return false } }
+// ...and a cap block of it a body takes from the ground beside it: the whole stack of cap under it grown, its stem close by, and the ground five below it at most (the
+// doubled ones stand 9 to 13 tall: a tower of dirt for a third of a mushroom a block)
+const CAP_UP = 5
+function capFromGround (bot, b) {
+  if (!grownMushroom(b)) return false
+  const p = b.position; let y = p.y
+  for (let c; (c = at(bot, p.x, y - 1, p.z)) && c.name === b.name; y--) if (!grownMushroom(c)) return false
+  for (; ; y--) { const c = at(bot, p.x, y - 1, p.z); if (!c || p.y - y > CAP_UP) return false; if (c.boundingBox === 'block' && !LEAF_RE.test(c.name) && c.name !== 'mushroom_stem') break }
+  return findBlocks(bot, /^mushroom_stem$/, { maxDistance: 7, count: 1, point: p, filter: grownMushroom }).length > 0
+}
 
 function v (x, y, z) { return new Vec3(x, y, z) }
 function at (bot, x, y, z) { return bot.blockAt(v(Math.floor(x), Math.floor(y), Math.floor(z))) }
@@ -54,6 +70,10 @@ function isOpenTrapdoor (b) {
   if (!b || !/_trapdoor$/.test(b.name)) return false
   try { const p = b.getProperties(); return !!(p && (p.open === true || p.open === 'true')) } catch { return false }
 }
+// DOES THIS BLOCK HOLD A BODY: solid, no open trapdoor's plate, and a box at all - an OPEN FENCE GATE has none, and the data gives it a full block's name as it
+// does the trapdoor: a way's second step was planned on the castle's own open gate, the body went through it into the gate's cell, "not made", and the way of 8 to
+// the roof ended at its first block, 2026-12-23 14:25. One rule for the stands, the falls and the ways' floors (no shapes told: by the name, as before)
+function holdsBody (b) { return isSolid(b) && !isOpenTrapdoor(b) && !(b.shapes && !b.shapes.length) }
 // AN OPEN TRAPDOOR OVER A LADDER IS A LADDER - vanilla since 1.9: open, a ladder right under it, both facing the same way.
 // The shaft's hatch, left open while the build goes on (build's hatches), is climbed through as the ladder itself. ONE
 // reading: the physics' (prismarine-physics climbableTrapdoor, enabled for 26.x by patch-mc262.js), the planner's
@@ -103,12 +123,12 @@ const SAFE_DROP = 3
 function dropAt (bot, x, y, z, max = 32) {
   const feet = at(bot, x, y, z)
   if (!feet) return Infinity
-  if ((isSolid(feet) && !isOpenTrapdoor(feet)) || isWaterBlock(feet)) return 0
+  if (holdsBody(feet) || isWaterBlock(feet)) return 0
   for (let k = 0; k <= max; k++) {
     const b = at(bot, x, y - 1 - k, z)
     if (!b || isLavaBlock(b)) return Infinity
     if (isWaterBlock(b)) return 0 // (landing in water of any depth takes no fall damage)
-    if (b.boundingBox === 'block' && !isOpenTrapdoor(b)) return k
+    if (holdsBody(b)) return k
   }
   return Infinity
 }
@@ -124,6 +144,11 @@ function floorTop (b) {
   if (sh && sh.length) return Math.max(...sh.map(q => q[4]))
   return isSolid(b) ? 1 : 0
 }
+// A FLOOR A FINGER THICK - a carpet: the body on it is one place with two cells, the carpet's own (its feet are there) and the
+// one over it (the stand's name, standable's and the planner's start). A step from the upper cell asked for the head room of
+// a body a block higher than it is: on the carpet of a tower room, a slab over the next cell, "no way out" beside an open
+// door and two finished cells broken, 2026-12-22 22:13. The steps of both cells are the steps from it: rooms.walkModel, move's planner
+function thinFloor (b) { return !!b && isSolid(b) && floorTop(b) < 0.1 }
 // the eye's height standing at feet cell p (on whatever floor is under it)
 function eyeAt (bot, p) { return p.y - 1 + floorTop(at(bot, p.x, p.y - 1, p.z)) + 1.62 }
 // EVERY HEIGHT THE EYE CAN BE AT standing in feet cell p: one on a level floor; on a floor of two heights - a stair: its low
@@ -146,7 +171,7 @@ function standable (bot, x, y, z) {
   const feet = at(bot, x, y, z)
   const head = at(bot, x, y + 1, z)
   if (!floor || !feet || !head) return false
-  if (!isSolid(floor) || isOpenTrapdoor(floor) || DANGER_FLOOR_RE.test(floor.name) || /_door$/.test(floor.name)) return false
+  if (!holdsBody(floor) || DANGER_FLOOR_RE.test(floor.name) || /_door$/.test(floor.name)) return false
   if (!bodyPassable(feet) || !bodyPassable(head)) return false
   if (floorTop(floor) > 1.01) return false
   return true
@@ -181,17 +206,52 @@ function feetPos (bot) { return bot.entity.position.floored() }
 // and every stand search names. Arrival judged on the floored cell never came: the legs ended "1.0b short" right under
 // their stand and the walks timed out with the body already there (24% of the failing stands had a slab or stair floor,
 // 2026-10-03 analysis)
+// (AND THE BLOCK IS WHAT THE FEET ARE ON: a top of its own at their height, or some of it under the body's middle. An open door is a plate at the cell's
+//  edge - a pace over the doorway's sill with the feet still on the carpet beside it, 0.06 up, the cell read one too high and every step into that doorway
+//  "not made": the first step of eight ways to the castle's top, 5s each, none begun, 2026-12-23 12:48)
 function standCell (bot) {
   const p = bot.entity.position; const f = p.floored(); const b = at(bot, p.x, p.y, p.z)
-  if (b && p.y - f.y > 0.001 && bot.entity.onGround && b.boundingBox !== 'empty') f.y += 1
+  const dy = p.y - f.y
+  if (b && dy > 0.001 && bot.entity.onGround && b.boundingBox !== 'empty' && (b.shapes || []).some(s => Math.abs(dy - s[4]) < 0.01 || (s[4] <= dy + 0.01 && p.x - f.x >= s[0] && p.x - f.x <= s[3] && p.z - f.z >= s[2] && p.z - f.z <= s[5]))) f.y += 1
   return f
 }
-function eyeBlock (bot) { const p = bot.entity.position; return at(bot, p.x, p.y + 1.62, p.z) }
+// WHAT HAS CLOSED ON THE BODY: a block whose box lies across the standing body. Nothing walks into one - a leaf, a hatch, a sliding block shut on it - and the server lays
+// the body flat under it, 0.6 high, its eyes at 0.4, and refuses each move up. A big dripleaf let the body through into a one-block pool and closed over it: stood up by its
+// own reading, the head over the water, it lay in it for 25s and drowned with the clock never started, 2026-12-23 22:21. (a hair inside the box: what it leans on is no lid)
+const FLAT_EYE = 0.4
+function lidOn (bot) {
+  const p = bot.entity.position; const y0 = p.y + 0.6; const y1 = p.y + 1.79
+  for (let y = Math.floor(p.y); y <= Math.floor(y1); y++) for (const x of new Set([Math.floor(p.x - 0.29), Math.floor(p.x + 0.29)])) for (const z of new Set([Math.floor(p.z - 0.29), Math.floor(p.z + 0.29)])) {
+    const b = at(bot, x, y, z); if (!b || b.boundingBox === 'empty') continue
+    if ((b.shapes || []).some(s => p.x + 0.29 > x + s[0] && p.x - 0.29 < x + s[3] && p.z + 0.29 > z + s[2] && p.z - 0.29 < z + s[5] && y1 > y + s[1] && y0 < y + s[4])) return b
+  }
+  return null
+}
+// (asked every physics tick: the lid only where the flat body's eyes would be in water - on land the standing eye's word is the same or drier; audit)
+// (AND WHERE THE SERVER ITSELF HAS THE BODY LYING FLAT - its own word, the pose it sends: under the hull of our own boat, no block a lid, the standing eye was dry and the flat one not. The air
+//  clock never ran, no row knew, and the bot drowned in 25 seconds, 2026-12-24 14:54. Seated in a boat the head is out whatever was sent last)
+function liesFlat (bot) {
+  const e = bot.entity; if (!e || !e.metadata || bot.vehicle) return false
+  const i = ((data(bot).entitiesByName.player || {}).metadataKeys || []).indexOf('pose')
+  return Number(e.metadata[i < 0 ? 6 : i]) === 3 // (3: swimming, crawling)
+}
+function eyeBlock (bot) { const p = bot.entity.position; const low = at(bot, p.x, p.y + FLAT_EYE, p.z); return isWaterBlock(low) && (liesFlat(bot) || lidOn(bot)) ? low : at(bot, p.x, p.y + 1.62, p.z) }
 function headInWater (bot) { return isWaterBlock(eyeBlock(bot)) }
 function feetInWater (bot) { const p = bot.entity.position; return isWaterBlock(at(bot, p.x, p.y, p.z)) }
+// (THE WHOLE BODY'S BOX, up to the lava's own top: the server burns whatever part of it is in. Asked of the column under its middle alone, the bot stood on
+//  clean grass with a shoulder 0.23 into the lava beside it - and the walk, whose steps are each refused in lava, let every key go: 20 to 0 in six seconds
+//  with no row knowing, 2026-12-24 03:44)
+const lavaTop = b => { const l = Number(b.metadata) || 0; return b.position.y + (l >= 8 ? 1 : (8 - l) / 9) }
+// THE BODY IS ALIGHT: the server's own word for it, the first bit of an entity's shared flags
+function onFire (bot) {
+  const e = bot.entity; if (!e || !e.metadata) return false
+  const i = ((data(bot).entitiesByName.player || {}).metadataKeys || []).indexOf('shared_flags')
+  return !!(Number(e.metadata[i < 0 ? 0 : i] || 0) & 1)
+}
 function inLava (bot) {
-  const p = bot.entity.position
-  return isLavaBlock(at(bot, p.x, p.y, p.z)) || isLavaBlock(at(bot, p.x, p.y + 1, p.z))
+  const p = bot.entity.position; const r = 0.299
+  for (let x = Math.floor(p.x - r); x <= Math.floor(p.x + r); x++) for (let z = Math.floor(p.z - r); z <= Math.floor(p.z + r); z++) for (let y = Math.floor(p.y + 0.001); y <= Math.floor(p.y + 1.799); y++) { const b = at(bot, x, y, z); if (isLavaBlock(b) && lavaTop(b) > p.y + 0.001) return true }
+  return false
 }
 
 function tod (bot) { return bot.time && typeof bot.time.timeOfDay === 'number' ? bot.time.timeOfDay : 6000 }
@@ -216,6 +276,10 @@ function ticksUntilNight (bot) { const t = tod(bot); if (isNight(bot)) return 0;
 // door, a detour) - clay's turn-back and every day trip's (director.homeByDark) are the same rule.
 function walkTicks (a, b) { return (dist2(a, b) + Math.abs(a.y - b.y)) / 4.3 * 20 * 1.4 }
 const HOME_MARGIN = 1800
+// THE MARGIN GROWS WITH THE WALK HOME: walkTicks is the middle pace of the log's walks (3.07 b/s), the slow quarter goes at 2.4 - 28% longer, and a fixed minute and a half was
+// all there was for it: from 700b out a slow walk came home at dusk, and one of three deaths far out that day was at dusk (audit, 2026-12-23). `w`: the walk home's own ticks
+const SLOW_WALK = 0.28
+function homeMargin (w) { return HOME_MARGIN + SLOW_WALK * w }
 function canSleepNow (bot) { const t = tod(bot); return (t >= 12542 && t < 23460) || bot.thunderState > 0 }
 
 // Would opening the cell at pos let lava in, or drop us into it? Lava on any side or over it, or under it one or two
@@ -256,9 +320,22 @@ function groundY (bot, x, z, fromY) {
 // Sky above the head? (open to the sky - no solid block for 20 up)
 // (throughTrees: a tree - leaves or a branch's log, groundY's own reading - is no roof: "underground" for a grave; the default
 //  counts them, as every caller always had)
+// (UP TO THE TOP OF THE WORLD: 22 blocks was the whole question, and every cave with a higher roof lay "under the open sky" - a lake at y59 with 50 of hill over it was
+//  the nearest open water, and the walk to fill a bucket there dug a shaft 35 down beside home, 2026-12-23 13:57. The sections with nothing in them are passed over)
+function skyAbove (bot, x, from, z, throughTrees) {
+  x = Math.floor(x); z = Math.floor(z); from = Math.floor(from)
+  let col = null; try { col = bot.world.getColumn(x >> 4, z >> 4) } catch {}
+  if (!col || !col.sections) return true
+  const low = (col.minY != null ? col.minY : (bot.game && bot.game.minY) || 0) >> 4
+  for (let i = Math.max(0, (from >> 4) - low); i < col.sections.length; i++) {
+    const s = col.sections[i]; if (!s || s.solidBlockCount === 0) continue
+    for (let y = Math.max(from, (i + low) << 4); y < (i + low + 1) << 4; y++) { const b = at(bot, x, y, z); if (b && b.boundingBox === 'block' && !(throughTrees && (LEAF_RE.test(b.name) || LOG_RE.test(b.name)))) return false }
+  }
+  return true
+}
 function openSky (bot, pos, { throughTrees = false } = {}) {
   for (let y = pos.y + 2; y < pos.y + 22; y++) { const b = at(bot, pos.x, y, pos.z); if (b && b.boundingBox === 'block' && !(throughTrees && (LEAF_RE.test(b.name) || LOG_RE.test(b.name)))) return false }
-  return true
+  return skyAbove(bot, pos.x, pos.y + 22, pos.z, throughTrees)
 }
 
 function dist2 (a, b) { const dx = a.x - b.x; const dz = a.z - b.z; return Math.sqrt(dx * dx + dz * dz) }
@@ -422,9 +499,9 @@ function hasAirNeighbour (bot, p) {
   return false
 }
 
-module.exports = { standCell, isOpenTrapdoor, climbableTrapdoor, climbableAt, plateEdge, LANTERN_RE, FURNITURE_RE, walkTicks, HOME_MARGIN, SAFE_DROP, dropAt,
-  data, v, at, name, isWaterBlock, isLiquidWater, holdsWater, isLavaBlock, isSolid, isAirish, standable, floorTop, eyeAt, eyesAt, feetPos, eyeBlock,
-  headInWater, feetInWater, inLava, tod, phase, dim, DAWN_LIGHT, isNight, isDay, ticksUntilNight, canSleepNow, lavaNear, holdsBackLava, waterNear,
+module.exports = { standCell, holdsBody, isOpenTrapdoor, climbableTrapdoor, climbableAt, plateEdge, LANTERN_RE, FURNITURE_RE, walkTicks, HOME_MARGIN, homeMargin, SAFE_DROP, dropAt,
+  data, v, at, name, isWaterBlock, isLiquidWater, holdsWater, isLavaBlock, isSolid, isAirish, standable, floorTop, thinFloor, eyeAt, eyesAt, feetPos, eyeBlock,
+  headInWater, lidOn, feetInWater, inLava, onFire, tod, phase, dim, DAWN_LIGHT, isNight, isDay, ticksUntilNight, canSleepNow, lavaNear, holdsBackLava, waterNear,
   groundY, openSky, dist2, dist3, blockIds, findBlocks, scanBlocks, stateIds, sectionMay, sightReach, hasAirNeighbour, skyLitFace,
-  bodyPassable, CLIMBABLE_RE, WATER_RE, LAVA_RE, LOG_RE, LEAF_RE, NATURAL_RE, FALLING_RE, DANGER_FLOOR_RE, HOT_RE, CONTACT_HURT_RE, hotBlock, burnsAt
+  bodyPassable, CLIMBABLE_RE, WATER_RE, LAVA_RE, LOG_RE, LEAF_RE, NATURAL_RE, grownMushroom, capFromGround, FALLING_RE, DANGER_FLOOR_RE, HOT_RE, CONTACT_HURT_RE, hotBlock, burnsAt
 }

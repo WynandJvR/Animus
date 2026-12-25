@@ -238,6 +238,9 @@ async function pickFuel (bot, itemsToSmelt, { allowWood = true, noCharcoal = fal
   if ((inv.count(bot, 'coal') + inv.count(bot, 'charcoal')) * 8 >= need) return true
   if (allowWood) {
     const w = craft().preferredWood(bot)
+    // (only what putFuel will burn - the one rule: a birch felled for a smelt, and "no fuel that may burn" at the furnace, 2026-12-23)
+    // (the coal in hand all the same: 1 coal for 14 iron smelts 8 of them)
+    if (!burnable(w + '_planks')) return inv.count(bot, 'coal') + inv.count(bot, 'charcoal') > 0
     return craft().ensure(bot, w + '_planks', Math.min(64, Math.ceil(need / 1.5)))
   }
   return false
@@ -255,6 +258,12 @@ async function clearBucket (bot, furnace) {
   if (inv.freeSlots(bot) < 1 && !inv.items(bot).some(i => i.name === 'bucket' && i.count < 16)) await base().tossJunk(bot).catch(() => 0)
   if (inv.freeSlots(bot) < 1 && !inv.items(bot).some(i => i.name === 'bucket' && i.count < 16)) { log('smelt', 'no room in the pack for the empty bucket in a fuel slot - that furnace waits'); return false }
   try { await furnace.takeFuel(); return true } catch (e) { log('smelt', `could not take the empty bucket out of the fuel slot: ${e.message}`); return false }
+}
+// how many furnaces the pack's fuel can light: what putFuel loads, by its own rule - the build's planks counted here and refused there lit two
+// of three furnaces with 2 coal, and 3 of 9 beef, then 3 of 9 raw iron, stayed raw (2026-12-23 18:49)
+function furnacesLit (bot, survival = false) {
+  const burnable = fuelRule(bot, { survival })
+  return inv.items(bot).reduce((t, i) => t + (/^(coal|charcoal|lava_bucket)$/.test(i.name) ? i.count : /_planks$/.test(i.name) && burnable(i.name) ? i.count * fuelValue(i.name) / 4 : 0), 0)
 }
 async function putFuel (bot, furnace, itemsToSmelt, { survival = false } = {}) {
   await clearBucket(bot, furnace)
@@ -371,14 +380,40 @@ async function openAt (bot, block, { shouldStop } = {}) {
 }
 
 // Smelt `count` of `output` and wait for it. Uses up to `maxFurnaces` furnaces in parallel.
+const SMELT_MS = 10000 // a furnace's time for one item
+// when a furnace with n to do is opened next: when they are through, FIVE at the latest - a big batch cut short (the dusk, a mob) had
+// its whole share still in the furnace, 0 of 64 in the pack at 150s, and a hungry body got its first bite at the end of it; audit
+function smeltWait (n) { return Math.min(n, 5) * SMELT_MS + 500 }
 async function smeltItem (bot, output, count, ctx = {}) {
   const input = inputFor(bot, output, count)
   if (!input) return false
+  if (input === 'cactus' && require('./cactusfarm').spare(bot) < count) { log('smelt', 'not smelting cactus - it is the farm\'s seed'); return false }
   const target = inv.count(bot, output) + count
+  // (WHAT OUR FURNACES HOLD OF IT ALREADY, FIRST: two iron put in, the task over before they came out - and the next one asking for the
+  //  same two went down the mine for others, 2 minutes, with them in the furnace by the door, 2026-12-23 17:21)
+  // (waited for only as far as pack and chests are short of the input: with clay enough in the chest, 32 bricks stood by another batch for minutes and were
+  //  smelted after it, not beside it; and no longer than till the count is there; audit)
+  if (!ctx.noWithdraw && inv.count(bot, input) < count && base().distHome(bot) <= 64 && furnaceCount(bot, output) + furnaceCount(bot, input) > 0) {
+    const short = Math.max(0, count - inv.count(bot, input) - base().bankCount(input))
+    const got = await collectOf(bot, output, { shouldStop: () => (ctx.shouldStop && ctx.shouldStop()) || inv.count(bot, output) >= target, maxWaitMs: short * 10500 })
+    if (inv.count(bot, output) >= target) return true
+    if (got > 0) { log('smelt', `${got} ${output} out of our own furnaces - ${target - inv.count(bot, output)} still to make`); count = target - inv.count(bot, output) }
+    if (ctx.shouldStop && ctx.shouldStop()) return false
+  }
   if (inv.count(bot, input) < count) {
     if (!await craft().ensure(bot, input, count, ctx)) return false
   }
   const survival = Object.values(inv.COOKED_OF).includes(output) // cooking a meal may burn the build's wood
+  // (THE FUEL IS AT HOME AS THE FURNACES ARE: short of it here and coal in the chests, home first - where this goes for its
+  //  furnaces anyway - and a slot made there for it. Asked for
+  //  down in the mine with a full pack it was "the pack is full - no coal taken" with 345 in the chests: the iron just mined
+  //  never smelted, no pickaxe, no diamonds, no obsidian - the trip given up, 2026-12-23)
+  if ((inv.count(bot, 'coal') + inv.count(bot, 'charcoal')) * 8 < count && base().bankCount('coal') + base().bankCount('charcoal') > 0 && base().distHome(bot) < base().BANK_HOME) {
+    const h = mem.get().home
+    // (never a walk for one who asked for no chests - a pick worn out in the mine made from the pack, a meal cooked on the road)
+    if (!ctx.noWithdraw && h && world.dist3(bot.entity.position, h) > 32) { const r = await base().goHome(bot, { shouldStop: ctx.shouldStop }); if (!r || !r.ok) return false }
+    if (base().distHome(bot) <= 48) await craft().slotForResult(bot, base().bankCount('coal') > 0 ? 'coal' : 'charcoal', 1, [input, output])
+  }
   if (!await pickFuel(bot, count, { noCharcoal: output === 'charcoal', survival })) { log('smelt', `no fuel for ${count} ${output}`); return false }
   // (furnaces to place for it, at most - as ever; furnaces to USE: every idle one there is, ~4 items each - 10s an item a
   //  furnace, so 14 raw iron in one furnace was 140s of the gear's wait, 2026-10-06; the opens cost a few seconds each)
@@ -386,12 +421,13 @@ async function smeltItem (bot, output, count, ctx = {}) {
   // (and no more furnaces than the fuel in the pack can light: pickFuel sized it for the whole batch - a coal a furnace (8
   //  smelts), a lava bucket one, wood ~4 smelts a furnace's share - 14 raw iron over 4 furnaces with 2 coal lit two, and
   //  6 of the 14 never went in; audit)
-  const fuelSlots = inv.items(bot).reduce((t, i) => t + (/^(coal|charcoal|lava_bucket)$/.test(i.name) ? i.count : /_(planks|log|wood|stem)$/.test(i.name) ? i.count * fuelValue(i.name) / 4 : 0), 0)
+  const fuelSlots = furnacesLit(bot, survival)
   const nUse = Math.max(nFurn, Math.min(Math.ceil(count / 4), Math.floor(fuelSlots)))
   let furns = furnacesNear(bot, 48)
   // furnaces live at home: away from it, walk back rather than leave a trail of furnaces across the map
   const home = mem.get().home
   if (home && world.dist3(bot.entity.position, home) > 32 && !furns.some(f => world.dist3(f.position, home) < 32)) {
+    if (base().distHome(bot) >= base().BANK_HOME) { log('smelt', `no ${output} out here - the furnaces are ${Math.round(base().distHome(bot))}b off, at home`); return false } // (a trip's raw meat is no reason to end it)
     const r = await require('./base').goHome(bot, { shouldStop: ctx.shouldStop })
     if (!r.ok) return false
     furns = furnacesNear(bot, 48)
@@ -405,7 +441,7 @@ async function smeltItem (bot, output, count, ctx = {}) {
   furns.sort((a, b) => isLit(a) - isLit(b) || (move.insideHut(b.position) ? 1 : 0) - (move.insideHut(a.position) ? 1 : 0))
   furns = furns.slice(0, Math.max(nFurn, Math.min(nUse, furns.filter(fb => !isLit(fb)).length)))
   const per = Math.ceil(count / furns.length)
-  let loaded = 0
+  let loaded = 0; const due = new Map() // furnace -> when its batch is through (10s an item)
   for (const fb of furns) {
     const left = Math.min(per, count - loaded, inv.count(bot, input))
     if (left <= 0) break
@@ -417,7 +453,7 @@ async function smeltItem (bot, output, count, ctx = {}) {
       if (inItem && inItem.name !== input) { f.close(); continue }
       if (!await putFuel(bot, f, left, { survival }) && !f.fuelItem()) { log('smelt', `no fuel that may burn for ${output}`); continue }
       const it = inv.items(bot).find(i => i.name === input)
-      if (it) { await f.putInput(it.type, null, Math.min(left, it.count)); loaded += Math.min(left, it.count); markFurnace(fb.position, { input, at: Date.now() }) }
+      if (it) { await f.putInput(it.type, null, Math.min(left, it.count)); loaded += Math.min(left, it.count); markFurnace(fb.position, { input, at: Date.now() }); due.set(fb, Date.now() + smeltWait(Math.min(left, it.count))) } // (what lay in it before smelts first and counts as much: my share's time)
     } catch (e) { log('smelt', `loading furnace failed: ${e.message}`) } finally { try { note(fb, f, bot) } catch {} try { f.close() } catch {} }
   }
   if (!loaded) {
@@ -430,18 +466,23 @@ async function smeltItem (bot, output, count, ctx = {}) {
     return false
   }
   log('smelt', `smelting ${loaded} ${input} -> ${output} in ${furns.length} furnace(s)`)
-  // wait, collecting as it comes
+  // (EACH FURNACE OPENED WHEN ITS BATCH IS THROUGH, not all of them every few seconds: with one in the safehouse and one outside
+  //  the wait for 8 iron was fourteen walks through the door, 2026-12-23 01:49)
   const t0 = Date.now()
-  const maxWait = (Math.ceil(loaded / furns.length) * 10 + 20) * 1000
-  while (inv.count(bot, output) < target && Date.now() - t0 < maxWait) {
-    await move.sleep(Math.min(10000, Math.max(3000, maxWait / 10)))
+  const maxWait = (Math.ceil(loaded / due.size) * 10 + 20) * 1000 // (over the furnaces that took a share)
+  while (inv.count(bot, output) < target && due.size && Date.now() - t0 < maxWait) {
+    const [fb, at] = [...due].sort((a, b) => a[1] - b[1])[0]
+    if (at > Date.now()) { await move.sleep(Math.min(3000, at - Date.now())); if (ctx.shouldStop && ctx.shouldStop()) break; continue }
     if (ctx.shouldStop && ctx.shouldStop()) break
-    for (const fb of furns) {
-      const f = await openAt(bot, fb, ctx)
-      if (!f) continue
-      // (noted like every other open: the wait's takes left the ledger saying "output waiting" - audit #26, 2026-09-27)
-      try { if (f.outputItem()) await f.takeOutput() } catch {} finally { try { note(fb, f, bot) } catch {} try { f.close() } catch {} }
-    }
+    const f = await openAt(bot, fb, ctx)
+    if (!f) { due.set(fb, Date.now() + 5000); continue }
+    // (noted like every other open: the wait's takes left the ledger saying "output waiting" - audit #26, 2026-09-27)
+    // (still at it - a lagging server: again when the rest is through; out, or its fire out: this one is done)
+    try {
+      if (f.outputItem()) await f.takeOutput()
+      const rest = f.inputItem()
+      if (rest && rest.name === input && isLit(bot.blockAt(fb.position) || fb)) due.set(fb, Date.now() + smeltWait(Math.min(rest.count, Math.max(1, target - inv.count(bot, output)))) /* (no longer than what is still short: more may lie in it than was asked for) */); else due.delete(fb)
+    } catch { due.set(fb, Date.now() + 5000) } finally { try { note(fb, f, bot) } catch {} try { f.close() } catch {} }
   }
   return inv.count(bot, output) >= target
 }
@@ -451,6 +492,8 @@ async function loadFurnaces (bot, input, maxItems, { anyWood = false, shouldStop
   // (the one door every log goes through to become charcoal: never the build's own species - a stripped or spruce log
   //  smelted is a castle cell short; 31 spruce logs went in this way, 2026-09-28)
   try { if (/_(log|wood)$/.test(input) && require('./materials').isReservedWood(bot, input)) { log('smelt', `not smelting ${input} - the build's own wood`); return 0 } } catch {}
+  // (nor the cactus farm's seed: what is to be planted is no dye yet - cactusfarm.seedKeep)
+  if (input === 'cactus') { maxItems = Math.min(maxItems, require('./cactusfarm').spare(bot)); if (maxItems <= 0) { log('smelt', 'not smelting cactus - it is the farm\'s seed'); return 0 } }
   const home = mem.get().home
   let furns = homeFurnaces(bot)
   // the furnace inside the safehouse stays free for charcoal (torches) and cooking when there are others

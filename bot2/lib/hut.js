@@ -406,7 +406,7 @@ function doorThreats (bot, out) {
     const p = h.e.position
     if (Math.abs(p.y - out.y) >= 6 || !reflex.onSurface(h.e)) return false
     const d = p.distanceTo(step)
-    if (!reflex.RANGED.has(h.e.name)) return d < DOOR_WALK_REACH
+    if (!reflex.shoots(h.e)) return d < DOOR_WALK_REACH
     return d < 16 && reflex.canSee(h.e, step)
   })
 }

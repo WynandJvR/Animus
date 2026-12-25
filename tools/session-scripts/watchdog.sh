@@ -89,6 +89,14 @@ while true; do
   # (progress is any block placed, not only the blueprint's count: the foundation under the rim is not in the total, and
   #  168 of its blocks in 2.5h read as "stuck", 2026-09-29)
   recent 30 | grep -aq "build step: placed [1-9]" && last_change=$now
+  # (every block stood and the count could not move: 125 campfires, candles and books set in a round read as "stuck" and as
+  #  "slow", 2026-12-25 - the finishing's own work is progress. A finishing that sets nothing for 30 min still alarms)
+  fin=0; recent 30 | grep -aqE "\(build\) (set [1-9][0-9]* of [0-9]+ |removed [1-9][0-9]* scaffold|turned [1-9][0-9]* of)" && { fin=1; last_change=$now; }
+  # (every block stands and the finishing hardly runs: it waits - for combs, for grass to grow, for its rest - and the count has nowhere to go: "stuck at 13849", 2026-12-25.
+  #  Ten minutes of rounds in 30 that set nothing is no waiting and still alarms)
+  if op buildstatus | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);process.exit(j.total>0&&j.done>=j.total?0:1)}catch{process.exit(1)}})"; then
+    rounds=$(recent 30 | grep -a "(dir) castle round:" | sed -E 's/.*round: ([0-9]+)s.*/\1/' | awk '{t+=$1} END{print t+0}'); [ "$rounds" -lt 600 ] && last_change=$now
+  fi
   # (away on an expedition the castle waits by design - its wood is what the trip fetches: not "stuck")
   exp=$(node -e 'try{console.log(require("C:/mc-bot-lab/bot2/memory.json").expedition?1:0)}catch{console.log(0)}'); [ "$exp" = 1 ] && last_change=$now
   # (and far from home - a respawn across the map walking back: the build's count cannot move from there, 2026-10-02)
@@ -99,7 +107,7 @@ while true; do
   # minutes of steps - the profile lines say where the time went. And a cell failing 4+ times in 30 min.
   if [ $((now - start)) -gt 1800 ]; then
     sl=$(recentSinceDeploy 30 | grep -a "(dir) castle round:" | sed -E 's/.*round: ([0-9]+)s, placed ([0-9]+).*/\1 \2/' | awk '{t+=$1; p+=$2} END{if (t >= 900 && p < 60) print p " placed in " int(t/60) " min of build rounds"}')
-    [ -n "$sl" ] && { echo "ALARM: slow build: $sl"; recentSinceDeploy 30 | grep -a "step profile" | tail -2 | cut -c2-400; exit 0; }
+    [ -n "$sl" ] && [ "$fin" = 0 ] && { echo "ALARM: slow build: $sl"; recentSinceDeploy 30 | grep -a "step profile" | tail -2 | cut -c2-400; exit 0; }
     fc=$(recentSinceDeploy 30 | grep -aoE "\(build\) [a-z_]+ at -?[0-9]+,-?[0-9]+,-?[0-9]+ won't place" | sort | uniq -c | awk '$1 >= 4' | sort -rn | head -1)
     [ -n "$fc" ] && { echo "ALARM: cell failing repeatedly: $fc"; exit 0; }
   fi

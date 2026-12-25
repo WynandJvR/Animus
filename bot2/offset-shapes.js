@@ -2,19 +2,23 @@
 // ==== A BAMBOO STALK STANDS OFF ITS CELL'S MIDDLE (2026-11-15) ===============================
 //
 // Vanilla moves an XZ-offset block's shape by an offset drawn from its position
-// (BlockBehaviour.OffsetType.XZ: Mth.getSeed(x, 0, z), up to 0.25 each way), and bamboo is the one
-// such block that COLLIDES - its stalk is a 3/16 post wherever the hash puts it in the cell.
+// (BlockBehaviour.OffsetType.XZ: Mth.getSeed(x, 0, z), up to 0.25 each way), and bamboo and pointed
+// dripstone are the two such blocks that COLLIDE - bamboo's stalk is a 3/16 post wherever the hash puts it in the cell.
 // minecraft-data carries ONE shape for every stalk, the one read at the origin (offset -0.25,-0.25:
 // [0.15625..0.34375] is vanilla's 6.5..9.5/16 less 0.25). So the body's physics walked into stalks the
 // server has elsewhere and missed the ones it has here: in a bamboo jungle on the way to a meadow the
 // server answered with 12-36 position syncs every 2s ("PINNED by the server"), the walk stuck three
-// legs running at -2583,68,-649 and the day's one allium trip went home with nothing, 2026-11-15 11:06.
+// legs running at x,y,z and the day's one allium trip went home with nothing, 2026-11-15 11:06.
 // Each bamboo the body reads (bot.blockAt - prismarine-physics' own world, the pathfinder's too)
 // gets its stalk where the server has it. Patched at load on the bot's own blockAt, like
 // collision-margin.js on the AABB prototype: survives npm install.
-// (pointed_dripstone is offset too, by up to 0.125; its shapes vary with thickness - not done here)
-
-const OFFSET_SOLID = { bamboo: { box: [6.5 / 16, 0, 6.5 / 16, 9.5 / 16, 1, 9.5 / 16], max: 0.25 } }
+// POINTED DRIPSTONE by up to 0.125, its boxes by thickness and direction (2026-12-23): 30s "PINNED by the server" at
+// x,y,z in a dripstone cave on the way back from the webs, a relog to get off it. All 12 corrections logged there
+// had the client's box inside a dripstone where this offset puts it (north edge .262, the body held at .96) and
+// clear of every one where the data has it.
+// The boxes are the DATA's own for the state, taken back to the cell's middle: every one of them was read at the origin,
+// whose offset is the full -max both ways. By name, how far the server lets it stray:
+const OFFSET_SOLID = { bamboo: { box: [6.5 / 16, 0, 6.5 / 16, 9.5 / 16, 1, 9.5 / 16], max: 0.25 }, pointed_dripstone: { max: 0.125 } }
 
 // Mth.getSeed: (long)(x * 3129871) ^ (long)z * 116129781L ^ (long)y, then l * l * 42317861L + l * 11L, >> 16.
 // The first product is Java INT arithmetic (it overflows before the cast), the rest long.
@@ -30,10 +34,12 @@ function offsetXZ (x, z, max = 0.25) {
   const f = v => Math.max(-max, Math.min(max, (Math.fround(Math.fround(Number(v & 15n)) / Math.fround(15)) - 0.5) * 0.5))
   return { x: f(s), z: f(s >> 8n) }
 }
-function shapeAt (name, x, z) {
+// (raw: the state's shapes as the data has them, never this function's own answer - moved twice it would be off again)
+function shapeAt (name, x, z, raw) {
   const o = OFFSET_SOLID[name]; if (!o) return null
-  const d = offsetXZ(x, z, o.max); const b = o.box
-  return [[b[0] + d.x, b[1], b[2] + d.z, b[3] + d.x, b[4], b[5] + d.z]]
+  const d = offsetXZ(x, z, o.max)
+  const mid = o.box ? [o.box] : (raw || []).map(b => [b[0] + o.max, b[1], b[2] + o.max, b[3] + o.max, b[4], b[5] + o.max])
+  return mid.map(b => [b[0] + d.x, b[1], b[2] + d.z, b[3] + d.x, b[4], b[5] + d.z])
 }
 
 function install (bot) {
@@ -43,7 +49,10 @@ function install (bot) {
     const orig = bot.blockAt
     const fixed = function (pos, extraInfos) {
       const b = orig.call(this, pos, extraInfos)
-      if (b && OFFSET_SOLID[b.name] && b.position && Array.isArray(b.shapes) && b.shapes.length) b.shapes = shapeAt(b.name, b.position.x, b.position.z)
+      if (b && OFFSET_SOLID[b.name] && !b.__offset && b.position && Array.isArray(b.shapes) && b.shapes.length) {
+        b.shapes = shapeAt(b.name, b.position.x, b.position.z, b.shapes)
+        Object.defineProperty(b, '__offset', { value: true })
+      }
       return b
     }
     fixed.__offsetShapes = true

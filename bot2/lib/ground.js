@@ -56,16 +56,19 @@ function work (bot, { x1, z1, x2, z2, groundY, height = 3, keep = () => false, s
   return out
 }
 
+// The fills' dirt in the pack, from the chests or dug: asked before the walk in by one who fills from inside a fence
+async function dirtInHand (bot, jobs, shouldStop) {
+  const fills = jobs.filter(j => j.kind !== 'clear').length
+  if (!fills || inv.count(bot, 'dirt') >= fills + 2) return
+  await require('./base').withdraw(bot, 'dirt', fills + 2 - inv.count(bot, 'dirt')).catch(() => 0)
+  if (inv.count(bot, 'dirt') < fills) await require('./craft').ensure(bot, 'dirt', fills + 2, { noWithdraw: true, shouldStop }).catch(() => false)
+}
 async function prepare (bot, area, { shouldStop, label = 'ground' } = {}) {
   const jobs = work(bot, area)
   const zones = area.allowZones || DEFAULT_ZONES
   const dig = (j, timeoutMs) => act.dig(bot, j, { allowZones: zones, timeoutMs })
   if (!jobs.length) return 0
-  const fills = jobs.filter(j => j.kind !== 'clear').length
-  if (fills && inv.count(bot, 'dirt') < fills + 2) {
-    await require('./base').withdraw(bot, 'dirt', fills + 2 - inv.count(bot, 'dirt')).catch(() => 0)
-    if (inv.count(bot, 'dirt') < fills) await require('./craft').ensure(bot, 'dirt', fills + 2, { noWithdraw: true, shouldStop }).catch(() => false)
-  }
+  await dirtInHand(bot, jobs, shouldStop)
   let done = 0
   // top down: clear first (a crop over a low cell comes off here), then fill
   jobs.sort((a, b) => (a.kind !== 'clear') - (b.kind !== 'clear') || b.y - a.y)
@@ -88,4 +91,4 @@ async function prepare (bot, area, { shouldStop, label = 'ground' } = {}) {
   return done
 }
 
-module.exports = { work, prepare, FURNITURE }
+module.exports = { work, dirtInHand, prepare, FURNITURE }

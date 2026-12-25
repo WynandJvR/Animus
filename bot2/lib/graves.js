@@ -98,7 +98,15 @@ function install (bot) {
     // y-14 in a cave killed the bot twice, the second time 30 blocks short of it, 2026-09-23)
     const going = mem.get().recovering
     // (and the grave this death leaves is in the same trap: going back for THAT one took the bot down the ravine again)
-    if (going && Date.now() - going.at < 10 * 60000) { d.abandoned = true; mem.update(m => { const x = (m.deaths || []).find(q => q.t === going.t); if (x) { x.abandoned = true; log('grave', `died going back for the grave at ${x.x},${x.y},${x.z} - leaving it, and this one`) } m.recovering = null }) }
+    // (A MOB'S DEATH IS NO TRAP: the ground did not kill the bot, a mob did - the grave's ground is as good as before, and a
+    //  body sent back bare (director.armourBack) dies to the shooter more often by design. Abandoned on it, the armour grave
+    //  it went back for was thrown away. A try on the grave instead - the second mob death on the way to the same grave
+    //  leaves it - and this death's own grave stays. Mob: the server's word when it came first, else a hit in the last 3s,
+    //  out of the lava and the void; audit F104-1, the mines' own rule, batch 96)
+    const mobDeath = c.kind ? /^(mob|explosion)$/.test(c.kind) : !!(hurt && hurt.by && now - hurt.at < 3000 && place !== 'lava' && place !== 'void')
+    if (going && Date.now() - going.at < 10 * 60000 && mobDeath) {
+      mem.update(m => { const x = (m.deaths || []).find(q => q.t === going.t); if (x) { x.mobTries = (x.mobTries || 0) + 1; x.mobBy = c.by || (hurt && hurt.by) || null; x.mobAt = now; if (x.mobTries >= 2) x.abandoned = true; log('grave', `killed by ${c.by || (hurt && hurt.by) || 'a mob'} going back for the grave at ${x.x},${x.y},${x.z} - ${x.abandoned ? 'twice: leaving it' : 'a try: it stays'}`) } m.recovering = null })
+    } else if (going && Date.now() - going.at < 10 * 60000) { d.abandoned = true; mem.update(m => { const x = (m.deaths || []).find(q => q.t === going.t); if (x) { x.abandoned = true; log('grave', `died going back for the grave at ${x.x},${x.y},${x.z} - leaving it, and this one`) } m.recovering = null }) }
     mem.update(m => { m.deaths.push(d); if (m.deaths.length > 30) m.deaths.shift() })
     mem.bump('deaths')
     log('death', `trail (1/s, ^ = off the ground): ${d.trail}`)

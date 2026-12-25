@@ -88,8 +88,8 @@ function parseBuildRequest (message, botName, cfg = {}) {
   let raw = String(message || '').trim()
   if (!BUILD_VERB.test(raw)) return null // must contain a build verb somewhere
   // Pull coordinates from ANYWHERE first, so they work whether they come BEFORE the
-  // verb ("go to 435 67 111 and build the castle") or AFTER ("build castle at 435 67
-  // 111"). Remove them so they can't confuse the before-guard or leak into the name.
+  // verb ("go to 100 64 200 and build the castle") or AFTER ("build castle at 100 64
+  // 200"). Remove them so they can't confuse the before-guard or leak into the name.
   let at = null
   const coord = raw.match(COORD_RE)
   if (coord) {

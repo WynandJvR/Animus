@@ -47,7 +47,18 @@ function free (b) { return !!b && world.isAirish(b) && !ANY_SAP_RE.test(b.name) 
 // One small box per tree: its trunk cell and the ring round it, soil to crown (never one box round them all - spread
 // round home, that box took in the base, the farm and the furnaces, 2026-09-24)
 function boxOf (s) { return s.quad ? { x1: s.x - 2, x2: s.x + 3, z1: s.z - 2, z2: s.z + 3, y1: s.y - 1, y2: s.y + QUAD_ROOM + 2 } : { x1: s.x - 1, x2: s.x + 1, z1: s.z - 1, z2: s.z + 1, y1: s.y - 1, y2: s.y + GROW_ROOM + 2 } }
-function setZone () { const o = orchard(); move.setZones('orchard', o ? o.spots.map(boxOf) : []) }
+// (an orchard where no tree grows holds no ground - noGrow: 53 dead spots kept every flat row by home from the cane bed,
+//  2026-12-22. A tree seen grown lifts the verdict and the zones stand again)
+function setZone () { const o = orchard(); move.setZones('orchard', o && !o.noGrow ? o.spots.map(boxOf) : []) }
+
+// (ground another work of ours took - the cane bed: the spots whose box comes within 1 of it are the orchard's no more)
+function giveUpGround (boxes) {
+  const o = orchard(); if (!o) return
+  const hit = s => { const a = boxOf(s); return boxes.some(b => a.x1 - 1 <= b.x2 && a.x2 + 1 >= b.x1 && a.z1 - 1 <= b.z2 && a.z2 + 1 >= b.z1 && a.y1 - 1 <= b.y2 && a.y2 + 1 >= b.y1) }
+  const n = o.spots.filter(hit).length; if (!n) return
+  mem.update(m => { m.orchard.spots = m.orchard.spots.filter(s => !hit(s)) }); setZone()
+  log('orchard', `gave up ${n} spot(s) - the ground is taken`)
+}
 
 // A cell a sapling can go in and grow: soil under, air (or a sapling / our own trunk) in it, open sky and room above.
 function spotOK (bot, p, room = GROW_ROOM) {
@@ -64,8 +75,8 @@ function spotOK (bot, p, room = GROW_ROOM) {
 }
 
 // New spots: the grid cells in rings out from home (16..48), nearest first, outside every protected zone and clear of
-// the safehouse; `n` of them at most.
-function newSpots (bot, n, { quad = false } = {}) {
+// the safehouse; `n` of them at most. `ok`: what else the caller asks of a spot - asked before it counts to the `n`.
+function newSpots (bot, n, { quad = false, ok = null } = {}) {
   const home = mem.get().home
   if (!home || n <= 0) return []
   const have = (orchard() || { spots: [] }).spots
@@ -90,7 +101,7 @@ function newSpots (bot, n, { quad = false } = {}) {
     const p = quad ? { x: c.x, y: gy + 1, z: c.z, quad: true } : { x: c.x, y: gy + 1, z: c.z }
     if (quad && QUAD.some(([dx, dz]) => world.groundY(bot, c.x + dx, c.z + dz, home.y + 12) !== gy)) continue // (a level square)
     // (clear of every other zone; the orchard's own trees are its grid neighbours, 3 apart - taken is the check there)
-    if (move.inZone(p, 2, ['orchard']) || !spotOK(bot, p)) continue
+    if (move.inZone(p, 2, ['orchard']) || !spotOK(bot, p) || (ok && !ok(p))) continue
     out.push(p)
   }
   return out
@@ -165,7 +176,35 @@ const NO_DEMAND = { squares: 0, singles: 0 }
 
 // Saplings wanted - for the squares (in fours) or the singles, each to its own demand; `logName`: the tree being cut, whose
 // leaves give its own species' saplings. The fell loop breaks leaves only while this is > 0.
+// GROUND THAT GROWS NO TREE: saplings standing past GROW_DAYS (or with no planting day - planted before the days were kept)
+// at three spots or more, and not one tree grown in the orchard. Every sapling of the orchard round the castle stood at stage
+// 1 for weeks and 18 bone meals grew none (expectedLogs); planting on there is saplings and walks for nothing, and an
+// expedition's saplings carried home for it a slot each. No planting and no saplings wanted while it holds - a grown tree
+// seen in the orchard ends it. Read only where the spots are loaded (an unloaded cell is no sapling)
+function stalledSpots (bot) {
+  const o = orchard(); if (!o) return []
+  const today = require('./day').dayNo(bot)
+  return o.spots.filter(s => (s.sapDay == null || today - s.sapDay > GROW_DAYS) && !trunkLog(bot, s) && cellsOf(s).some(c => { const b = world.at(bot, c.x, c.y, c.z); return !!b && ANY_SAP_RE.test(b.name) }))
+}
+// (A REMEMBERED VERDICT: read where the spots are loaded - most of their cells in the world - and kept in the orchard's
+//  record; away, where they are not, the record speaks. The wood trips that ask for saplings run hundreds of blocks out,
+//  where an unloaded orchard read "nothing stalled" and sent them hunting saplings again; audit F106-1. A tree seen grown
+//  on a loaded read clears it)
+let noGrowSaid = null
+function noGrow (bot) {
+  const o = orchard(); if (!o || !o.spots.length) return false
+  const loaded = o.spots.filter(s => !!world.at(bot, s.x, s.y, s.z)).length
+  if (loaded * 2 < o.spots.length) return !!o.noGrow
+  const st = stalledSpots(bot)
+  const now = st.length >= 3 && !grown(bot).length
+  if (!now) { if (o.noGrow) { mem.update(m => { delete m.orchard.noGrow }); setZone() } return false }
+  const d = require('./day').dayNo(bot)
+  if (!o.noGrow) { mem.update(m => { m.orchard.noGrow = { day: d } }); setZone() }
+  if (noGrowSaid !== d) { noGrowSaid = d; log('orchard', `${st.length} saplings have stood past ${GROW_DAYS} days with not a tree grown in the orchard - trees do not grow here: no more planting, no saplings wanted`) }
+  return true
+}
 function wantSaplings (bot, demand = NO_DEMAND, logName = null) {
+  if (noGrow(bot)) return 0
   const c = spotCounts(); const e = empty(bot); const eq = e.filter(s => s.quad).length
   const wantQ = 4 * (Math.max(0, Math.min(demand.squares, 100) - c.squares) + eq) - quadCount(bot)
   const wantS = Math.max(0, Math.min(demand.singles, 400) - c.singles) + (e.length - eq) - sapCounts(bot).singleN
@@ -192,6 +231,7 @@ function singlesDue (bot, singleN) { return singleN >= SINGLE_BATCH || (orchard(
 // the director's trigger and the planter's plan one rule. A trigger on "any sapling, any empty spot" picked plant again and
 // again for nothing (4 in a row, 2026-09-28).
 function plantable (bot, sc, demand = NO_DEMAND) {
+  if (noGrow(bot)) return false
   const c = spotCounts(); const fill = empty(bot)
   const used = {}; const left = x => sc.n(x) - (used[x] || 0)
   for (const s of fill.filter(q => q.quad)) { const sp = squareSpecies(bot, s, left); if (sp) return true }
@@ -246,7 +286,7 @@ async function plant (bot, { demand = NO_DEMAND, shouldStop } = {}) {
       // it must stay there: a sapling that pops off at once came back as "planted" eleven times in 2s (2026-09-24)
       await new Promise(r => setTimeout(r, 300))
       const now = world.at(bot, c.x, c.y, c.z)
-      if (now && ANY_SAP_RE.test(now.name)) planted++
+      if (now && ANY_SAP_RE.test(now.name)) { planted++; const d = require('./day').dayNo(bot); mem.update(m => { const q = ((m.orchard && m.orchard.spots) || []).find(t => t.x === s.x && t.y === s.y && t.z === s.z); if (q) q.sapDay = d }) } // (the day it went in: expectedLogs)
       else { dropSpot(s, `the sapling did not stay (${now ? now.name : '?'} there)`); break }
     }
   }
@@ -339,13 +379,21 @@ async function harvest (bot, { logs = Infinity, demand = NO_DEMAND, shouldStop, 
 
 // THE ORCHARD'S COMING WOOD of a species: its growing spots (a sapling of that species standing) at their own learnt yield -
 // a square's, a single's. What a wild trip for the same logs would race (director's feasible)
+// (A SAPLING COUNTS WHILE IT MAY STILL GROW: planted within GROW_DAYS. A sapling in the light grows in under a day by the
+//  random ticks (a stage each 1 in 7 of them, about 8 minutes a stage); one standing longer is not growing. The orchard's
+//  47 stood for weeks, every one at stage 1, not a tree grown or cut since 10-07 - and 18 bone meals on three of them grew
+//  none (each meal there is a grow attempt, 45%): the trees cannot grow round that home. Credited all the same at the
+//  learnt yield, "the orchard is growing ~643 of the 266 still short" held every wild spruce trip back and the castle's
+//  upper floors waited on spruce for good, 2026-11-16. A spot with no planting day (planted before this) is no credit)
+const GROW_DAYS = 4
 function expectedLogs (bot, logName) {
   const sap = logName.replace(/_log$/, '_sapling'); const y = yields(); const o = orchard()
   if (!o) return 0
+  const today = require('./day').dayNo(bot)
   let n = 0
-  for (const s of o.spots) { const b = world.at(bot, s.x, s.y, s.z); if (b && b.name === sap && !trunkLog(bot, s)) n += s.quad ? y.square : y.single }
+  for (const s of o.spots) { if (s.sapDay == null || today - s.sapDay > GROW_DAYS) continue; const b = world.at(bot, s.x, s.y, s.z); if (b && b.name === sap && !trunkLog(bot, s)) n += s.quad ? y.square : y.single }
   return Math.round(n)
 }
 function info (bot) { const o = orchard(); return o ? { spots: o.spots.length, grown: grown(bot).length, empty: empty(bot).length } : null }
 
-module.exports = { ANY_SAP_RE, SINGLE_SAP_RE, sapCounts, trunkLog, demandFor, yields, expectedLogs, squareSpecies, quadSap, plantable, orchard, setZone, plant, harvest, grown, empty, wantSaplings, saplingCount, newSpots, spotOK, info, SAPLING_RE }
+module.exports = { giveUpGround, noGrow, ANY_SAP_RE, SINGLE_SAP_RE, sapCounts, trunkLog, demandFor, yields, expectedLogs, squareSpecies, quadSap, plantable, orchard, setZone, plant, harvest, grown, empty, wantSaplings, saplingCount, newSpots, spotOK, info, SAPLING_RE }

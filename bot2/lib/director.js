@@ -32,17 +32,34 @@ const boat = require('./boat')
 const orchard = require('./orchard')
 const pen = require('./pen')
 const canefarm = require('./canefarm')
+const cactusfarm = require('./cactusfarm')
 const litter = require('./litter')
 const foreign = require('./foreign')
 let litterSeeded = false // (the pillars from before the ledger: looked for once a run, once the orchard's zone is set)
 // (before EITHER tidy rung counts: called from the castle's-gap rung only, it never ran - the castle always has work, and
 //  the tidies came from the before-the-castle rung; the stairs the operator asked about stood on, forgotten, 2026-09-30)
-function seedLitter () { if (!litterSeeded && orchard.orchard()) { litterSeeded = true; litter.seed(bot) } }
+function seedLitter () { const j = build.getJob(); if (!litterSeeded && orchard.orchard() && j && j.foundation) { litterSeeded = true; litter.seed(bot) } }
 const LITTER_BATCH = 8
 let steerSaid = null // (the wait-without-raw line, once per item)
 let steerProbeSaid = null // (the steer probe's line, once per waited item and pick)
 const strayMiss = mem.persistedMap('strayMiss') // (a stray build block that would not come up: key -> { n, day })
 let siteTidyAsked = 0 // (when the site's scaffold was last counted for the day's teardown)
+// NOTHING LEFT A ROUND COULD DO: the last step set nothing, all it needs is in the pack or the chests, nothing is in a furnace. The round began again every few minutes all the same - 0 placed,
+// "did not succeed", eight times in ten minutes over a roof's last five blocks, and nobody was told what was wrong with them, 2026-12-25. Said once, by cell and reason; the build is offered
+// again when that can have changed: a cell's rest is over, one was set or lost, another build (build.wokeSince)
+let standing = null; let standingSaid = ''
+function standsStill (name) {
+  const need = (build.cachedStatus(bot) || {}).need || {}
+  if (!Object.entries(need).every(([it, n]) => countOf(it) + base.bankCount(it) >= n)) return false
+  const l = build.leftNow(bot); if (!l || !l.cells.length || !l.cells.some(c => c.rests) || l.cells.some(c => c.open)) return false // (none resting: nothing would ever wake it. One that does not rest and could go in now: the step ended for another reason, the next one sets it; audit)
+  standing = l
+  const say = l.cells.map(c => c.k + c.why).join('|')
+  if (say !== standingSaid) { standingSaid = say; log('dir', `${name}: ${l.cells.length} block${l.cells.length > 1 ? 's' : ''} left that I cannot set, and nothing to fetch for them - ${l.cells.slice(0, 8).map(c => `${c.name} at ${c.k}: ${c.why}`).join('; ')}${l.cells.length > 8 ? `; and ${l.cells.length - 8} more` : ''}. Tried again as each one's rest ends (the next in ${Math.ceil(build.restsFor(l) / 60000)} min)`) }
+  return true
+}
+function stoodStill () { if (standing && build.wokeSince(bot, standing)) standing = null; return !!standing }
+let noPickDay = null // (the day a castle round last found nothing to gather that fits: from then on the day has room for the site's teardown)
+let gapTidyDay = null // (the day the teardown was first asked in that room: not held by the morning's count)
 let idleTidyAsked = 0 // (and for an idle hour's: the same 5-minute bound on the site diff)
 const LITTER_CAP = 48 // (our own blocks standing round home past which the tidy goes before the castle)
 
@@ -109,7 +126,7 @@ function homeByDark () {
   //  anywhere within 200. The margin's 1800 ticks are for the long ways home, a mine's climb: at the site 47b off they
   //  ended the castle's day 105s early, of a 600s working day, 2026-09-28)
   if (world.dist3(bot.entity.position, h) < 64) return false
-  return world.ticksUntilNight(bot) < walk + world.HOME_MARGIN
+  return world.ticksUntilNight(bot) < walk + world.homeMargin(walk)
 }
 let taskCancelled = () => false
 // (at the hurt line a day trip stops whether or not food is at hand: tooHurt's "and can heal" let an iron trip walk on at hp 5
@@ -120,44 +137,364 @@ const EVENING = 10500
 // (a hostile about home on the surface, as the hideout reads it - bats aside: the evening's prep stops for it)
 function prepThreat () { return reflex.hostiles(16).some(h => h.e.name !== 'bat' && Math.abs(h.e.position.y - bot.entity.position.y) < 6) }
 // the pen's jobs done at home in a minute (pen.work kinds); the rest are trips
-const PEN_SHORT = new Set(['gate', 'shear', 'breed'])
+const PEN_SHORT = new Set(['gate', 'clear', 'floor', 'shear', 'breed', 'cull'])
 // the build's band itself waits on wool (or a carpet or bed made of it): the pen's trips are the build's then
 function woolHolds () { const w = mem.get().buildWaiting; return !!w && /_wool$|_carpet$|_bed$/.test(w) }
+// THE NIGHT FOR THE WEBS: string is only ever a part of a thing - looms, candles - and its webs hang a long tunnel off the mine: no trip of a day's
+// pace, and the night is slept away beside it. Fit for a fight underground, as the spider night asks
+// A NIGHT AT HOME WITH WORK IN IT, and the daylight an expedition wants before it gives that night up: half a day's. The one for 3 mushrooms left at tod 10140, walked 90s, camped 240 blocks out
+// and let the 21 cobwebs by the mine be, for a build that waits on string, 2026-12-24 08:09
+const HALF_DAY = 6450
+function nightPays () { return stoneShort() || webNight() || ironNight() || !!deepNight() }
+function webNight () { const p = orchardPlan(); return !!p && p.string > 0 && mining.websDue() > 0 && bot.health >= 18 && inv.armorPoints(bot) >= 10 && !!inv.bestWeapon(bot) }
+// THE NIGHT FOR THE IRON: 207 raw iron short for 130 cells - bars, chains, lanterns - the most of any raw, and the night went to the webs, to the coal, to
+// cobblestone or to bed, never to it: its trips were the day's alone, 2026-12-23. As fit as for the webs. A night's worth at a time (IRON_NIGHT: the kit is
+// made for what is asked, 30 blocks an ore)
+const IRON_NIGHT = 24
+// (A NIGHT MINED IS NINE MINUTES A SLEEPER HAS NOT SPENT - dusk to dusk 20 minutes against 11, 2026-12-23. What the last whole one cost a cell is held against the
+//  rounds' own pace, as every trip's is: dearer, and the bed has the night, till the building has slowed to it; audit)
+// (the night is the gear's: no armour to speak of. Its lot is what the gear wants and no more, and it ends at hp 14, not at the bare hurt line's 9 - two blows; audit)
+function gearNight () { return inv.armorPoints(bot) < 10 }
+function ironNight () {
+  // (or bare for want of that very iron, the shield in hand: armour asked for first, the nights that dig it never came - killed far out,
+  //  no iron in the chests, it stood at the mine's face at dusk and climbed 37 up to bed, 2026-12-23 17:14. The shield first, by day,
+  //  as the gear's own trip has it: ironTrip)
+  if (!(mem.get().mine && bot.health >= 18 && inv.bestWeapon(bot))) return false
+  // (and never for the pickaxe alone - its three ingots are a day's trip: with the chest and the head on, this night was slept before; audit)
+  if (gearNight()) return inv.hasShield(bot) && gearIronShort(true) > (pickWaits() ? IRON_COST.iron_pickaxe : 0) // (no pace to weigh it against: nothing goes out without it)
+  const p = orchardPlan(); if (!(p && p.iron > 0)) return false
+  const w = mem.get().ironNightCost; const pace = w ? nightPace(w.job) : null
+  return !(pace && w.per > pace)
+}
+// THE NIGHT FOR THE ORE ONLY AN IRON PICKAXE TAKES - redstone, diamond, gold: 13 redstone held 42 cells of the castle, its band 72 under the mine's own floor, and
+// it was a day's trip or none, 2026-12-24. As fit as for the webs, the one that opens the most cells first; what the last such night cost a cell weighed as the iron's is
+const DEEP_ORES = Object.keys(craft.GATHER).filter(r => craft.GATHER[r].ore && craft.GATHER[r].tier === 3)
+// (a build out of blocks it can place has no pace to weigh a night against, as by day: a trip that came home empty drops the empty rounds, and the last good ones' 12.4s
+//  stood again - 3 diamonds at 48.5s refused with nothing to lay; audit)
+function nightPace (name) { return buildDry(name, false) ? null : lastPace(name) }
+function deepNight () {
+  const p = orchardPlan(); if (!p || !p.deepCells || !mem.get().mine || bot.health < 18 || inv.armorPoints(bot) < 10 || !inv.bestWeapon(bot) || inv.toolTier(bot, 'pickaxe') < 3) return null
+  let best = null
+  for (const r of DEEP_ORES) {
+    const cells = p.deepCells[r] || 0; if (!(p[r] > 0) || !cells) continue
+    const w = (mem.get().deepNightCost || {})[r]; const pace = w ? nightPace(w.job) : null; if (pace && w.per > pace) continue
+    if (!best || cells > best.cells) best = { raw: r, n: p[r], cells }
+  }
+  return best
+}
+// (as noteIronNight: a night that dug stairs, was cut short with nothing or ended hurt says nothing of the ore; one that looked and found none is dear)
+function noteDeepNight (d, got, secs, was, low) {
+  const cs = build.cachedStatus(bot); if (!cs || low || (secs < 120 && !got) || was !== mineAt() || inv.toolTier(bot, 'pickaxe') < 3) return // (nor one its pickaxe wore out on; audit)
+  const per = Math.round(secs / (d.cells * Math.min(1, Math.max(1, got) / d.n)) * 10) / 10
+  mem.set('deepNightCost', Object.assign({}, mem.get().deepNightCost, { [d.raw]: { job: cs.name, per } })); log('dir', `the night's ${d.raw} came to ~${per}s a cell (${got} in ${Math.round(secs)}s), the last rounds ${(lastPace(cs.name) || 0).toFixed(1)}s a block`)
+}
+// ONE LOT, AND ON WHILE IT PAYS: the first iron night had its 24 in 65s off four veins and went to bed 204 short - 5s a cell where a block of the castle takes 20 and
+// more, 2026-12-23 12:37. What the LAST lot cost a cell is weighed against the rounds' pace at every turn - the seconds since it began, so a tunnel that finds
+// nothing grows dear by itself. No pace known, or not whole any more (the known ore lies in open caves): the one lot, as before
+// got: the iron so far; marks: [{ t, got }] as it came in; perCell: raw iron a cell of the build takes (pure)
+function ironLotPays (marks, got, now, perCell, pace, hp) {
+  if (got < IRON_NIGHT) return true
+  if (!pace || !perCell || hp <= 14) return false
+  const from = marks.filter(q => q.got <= got - IRON_NIGHT).pop() || marks[0]
+  return (now - from.t) / 1000 / Math.max(1, got - from.got) * perCell < pace
+}
+function ironPerCell () {
+  const cs = build.cachedStatus(bot); if (!cs) return null
+  const tot = mats.planFor(bot, cs.need).raw || {}; const h = (mats.openedBy(bot, cs.need, tot, r => r === 'raw_iron') || {}).raw_iron
+  return h && h.cells ? Math.max(1, tot.raw_iron || 0) / h.cells : null
+}
+// (none for a night that dug stairs or went to another level, was cut short, or ended hurt: that says nothing of the ore)
+const mineAt = () => { const m = mem.get().mine; return m ? `${(m.levels || []).length}/${m.active || 0}/${!!m.stairsDone}` : '' }
+function noteIronNight (got, secs, was) {
+  const cs = build.cachedStatus(bot); if (!cs || (secs < 120 && !got) || was !== mineAt() || bot.health <= reflex.hurtLine()) return
+  const pc = ironPerCell(); if (!pc) return
+  const per = secs / Math.max(1, got) * pc
+  mem.set('ironNightCost', { job: cs.name, per: Math.round(per * 10) / 10 }); log('dir', `the night's iron came to ~${per.toFixed(1)}s a cell (${got} in ${Math.round(secs)}s), the last rounds ${(lastPace(cs.name) || 0).toFixed(1)}s a block`)
+}
 // the next layers short of cobblestone (raw, through the planner: stone, smooth stone, bricks all come from it) - a stack
 function stoneShort () { try { return (mats.planFor(bot, windowNeeds()).raw.cobblestone || 0) >= 64 } catch { return false } }
-function dayStop () { return taskCancelled() || nightSoon() || bot.health <= reflex.hurtLine() || homeByDark() }
+// A PEN'S SHORT VISIT ENDS BY THE RULE IT BEGAN BY - the day's own end (pen.visitFits), the hurt line, a call: never homeByDark. The cattle's pen
+// stands across that rule's 64 blocks from home: begun at tod 10750 and over, the visit was called off as the bot stepped to the paddock's far side -
+// culled, and 0, 0 and 2 cows fed on three visits running, the herd 24 to 11, 2026-12-23. (the dusk's walk to the bed is from anywhere within 200)
+function penStop (kind) { return PEN_SHORT.has(kind) ? () => taskCancelled() || nightSoon() || bot.health <= reflex.hurtLine() : dayStop }
+function dayStop () { return taskCancelled() || dayOver() }
+function dayOver () { return nightSoon() || bot.health <= reflex.hurtLine() || homeByDark() }
 // A TRIP FITS THE DAY when the walk to its source, the walk home from there and a minute's work all end before the rule
 // that calls the bot in: the evening rule (EVENING, a source past the grounds) or the dusk (a source round home). A
 // source not yet known is a 96-block search. Every trip the castle round picked at the day's end was ended at once by
 // those rules - the pack emptied and the shears taken for an oak_leaves trip four evenings running, the sleep the next
 // thing; a 208-block dark oak walk begun at tod 10500 and called home 8s in (2026-10-03)
 const TRIP_WORK = 1200
-function tripFitsDay (raw) {
-  if (world.phase(bot) !== 'day' || dayStop()) return false
+// WHAT STANDS BEFORE THE OBSIDIAN: trips down the mine still to make for its diamond pickaxe - the diamonds, and the iron for the
+// pickaxe that takes those. 0: the pickaxe or its diamonds are held
+function pickTrips () {
+  const n = k => inv.count(bot, k) + base.bankCount(k)
+  if (inv.toolTier(bot, 'pickaxe') >= 4 || n('diamond_pickaxe') > 0 || n('diamond') >= 3) return 0
+  return inv.toolTier(bot, 'pickaxe') >= 3 || n('iron_pickaxe') > 0 || ironStock() >= 3 ? 1 : 2
+}
+// A DEEP ORE'S FACE is the bottom of the mine as far as it is dug, and the stairs from there to its band are still to cut: 31 steps took 148s, 2026-12-24 03:08. By the
+// cursor of the level last worked, a day's trip for redstone was priced as a walk to y15 and back, 72 over the ore; audit
+const DEEP_Y = { raw_gold: -16, diamond: -57, redstone: -57 }; const STAIR_TICKS = 96
+function deepFace (raw) {
+  const m = mem.get().mine; if (!m || !(raw in DEEP_Y) || inv.armorPoints(bot) < 10 || !(inv.toolTier(bot, 'pickaxe') >= 3 || base.bankCount('iron_pickaxe') > 0)) return null // (as fit as its night, but for the hp: the day's own lines have that)
+  const c = mining.levelsOf(m).map(l => l.cursor).filter(Boolean).sort((a, b) => a.y - b.y)[0] || m.entrance; if (!c) return null
+  const left = c.y - DEEP_Y[raw]
+  return { at: { x: c.x, y: Math.min(c.y, DEEP_Y[raw]), z: c.z }, dig: left > 6 ? left * STAIR_TICKS : 0 }
+}
+// Where a trip for `raw` goes and its walk there and back in ticks (tripFitsDay's and tripWorth's one reading of it)
+function tripWay (raw) {
   const me = bot.entity.position; const home = mem.get().home || me
   // (the mine next to home is the stone and ore's source - unknown, a cobble trip read as a 96-block search; audit A5)
-  const m = mem.get().mine
-  const src = (/^(cobblestone|cobbled_deepslate|raw_iron|coal|granite|diorite|andesite|tuff)$/.test(raw) && m && (m.cursor || m.entrance)) || gather.knownResource(raw, me, /_log$/.test(raw) ? { maxFromHome: 5000 } : forage.handles(raw) ? { maxFromHome: 1200 } : undefined) ||
-    (/_leaves$/.test(raw) ? gather.knownResource(raw.replace(/^(flowering_)?azalea_leaves$/, 'oak_leaves').replace(/_leaves$/, '_log'), me, { filter: p => !move.inZone(p, 2) }) : null) || // (leaves grow on the trees remembered - the trip's own lead; audit)
+  const m = mem.get().mine; const df = DEEP_ORES.includes(raw) ? deepFace(raw) : null
+  const src = (/^(moss_block|(flowering_)?azalea)$/.test(raw) && forage.mossOpen(bot, raw) ? forage.mossBed(bot) || home : null) || // (the moss bed by home grows it, whatever cave is on record)
+    (/azalea_leaves$/.test(raw) && forage.gardenOpen(bot, raw) ? home : null) || // (its tree is grown by home: forage.growLeafTree)
+    (/^(cobblestone|cobbled_deepslate|raw_iron|coal|granite|diorite|andesite|tuff)$/.test(raw) && m && (m.cursor || m.entrance)) || (df && df.at) || gather.knownResource(forage.spotKey(raw), me, /_log$/.test(raw) ? { maxFromHome: 5000 } : { maxFromHome: forage.knownReach(raw) }) ||
+    (/_leaves$/.test(raw) && !/azalea/.test(raw) ? gather.knownResource(raw.replace(/_leaves$/, '_log'), me, { filter: p => !move.inZone(p, 2) }) : null) || // (leaves grow on the trees remembered - the trip's own lead; audit. Not an azalea's: forage.treeHidden)
+    (raw === 'ink_sac' ? clay.squidSpots(bot)[0] : null) || // (the squid remembered)
+    (raw === 'obsidian' ? gather.knownResource('lava_pool', me, { maxFromHome: 240 }) : null) || // (and the pool: forage.quench)
     (forage.exhausted(raw) ? forage.landLead(raw) : null) // (a plant searched out round home goes to its own land: the day's fit is that walk; audit)
+  const out = world.walkTicks({ x: 0, y: 0, z: 0 }, { x: 96, y: 0, z: 0 })
+  const back = src ? world.walkTicks(src, home) : world.walkTicks(me, home) + out // (the walk home's own part)
+  const dig = df && src === df.at ? df.dig : 0
+  return { src, back, dig, walk: src ? world.walkTicks(me, src) + back + dig : back + out }
+}
+function rawFitsDay (r) { return r !== 'clay_ball' && r !== 'sand' ? tripFitsDay(r) : (r === 'sand' ? !clay.exhausted('sand') && clay.tripFits(bot, 'sand') : !clay.exhausted() && clay.tripFits(bot)) }
+// WHAT A TRIP NOW IS WORTH: the raw whose cells come cheapest - its walk, its work and its units over the cells it alone holds up,
+// and the placing of them. Against the step's own pace (build.stepPace): the days went to the scattered last cells in stock, 56
+// blocks at 6.8s each, 58 cells' walks, and at dusk "nothing to gather, none fits the hour" with 199 andesite holding ~270 cells,
+// 2026-12-23 03:45
+const CLOSE_PACE = 2 // (s a block with the cells close together: 1.1 to 2.0 a round, 2026-12-23)
+const UNIT_S = 2 // (s a unit of a raw taken, its walks from one to the next in it)
+// raw -> the day a trip for it brought none: after every other raw that fits, for the rest of that day
+const cameEmpty = new Map()
+const emptyToday = r => cameEmpty.get(r) === day.dayNo(bot)
+const slowTrip = new Map() // raw -> the day a trip for the pace brought nothing: not again that day
+// WHAT TRIPS REALLY TAKE against that estimate, a raw's own trips first: 32 oak logs came home in 264s, estimated 173 - trees far
+// apart, a longer way back, 2026-12-23. A raw never timed goes by the middle of the others once three are; before that the estimate as it is
+const tripReal = mem.persistedMap('tripReal') // raw -> { f, n }: real over estimated, the newest half the weight
+function tripSecs (raw, units, walk) { return (walk + TRIP_WORK) / 20 + Math.max(UNIT_S, mats.takeCost(raw)) * units }
+function tripFactor (raw) {
+  // (EMPTY-HANDED COUNTS: each such trip since the last that brought some makes the next that much dearer. Not counted, two azalea leaves were the best trip of every day and the
+  //  cactus for 100 cells stood behind them, 2026-12-24)
+  const e = tripReal.get(raw); if (e && e.n) return e.f * (1 + (e.none || 0))
+  const none = 1 + ((e && e.none) || 0)
+  const l = [...tripReal.values()].filter(v => v.n).map(v => v.f).sort((a, b) => a - b); return none * (l.length >= 3 ? Math.max(1, l[Math.floor((l.length - 1) / 2)]) : 1) // (never under the estimate: the timed ones are short trips, their fixed minute of work not needed - a third off a long one's walk; audit)
+  // (three raws timed: one trip among far trees says nothing of a mine; audit)
+}
+// (after the haul is in: `t` as tripBegun read it. None brought says nothing of the pace - slowTrip has those; nor does one a night or a grave ran through)
+function mineLow () { const m = mem.get().mine; return m ? Math.min(...mining.levelsOf(m).map(l => l.cursor ? l.cursor.y : Infinity)) : Infinity }
+function tripBegun (raw) { return { raw, at: Date.now(), aside: asideMs, walk: tripWay(raw).walk, had: stockOf(raw), low: mineLow(), day: day.dayNo(bot), deaths: (mem.get().stats || {}).deaths || 0 } }
+// (counted as the plan counts, a class with all its kinds: by the bare name 'log' or a dye's flower was 0 before and after. Never the fuel:
+//  the furnaces take it as it comes home. Nor a trip called off for another task, its walk half done; audit)
+function tripEnded (t) {
+  const got = stockOf(t.raw) - t.had; if (t.raw === 'fuel' || taskCancelled() || day.dayNo(bot) !== t.day || ((mem.get().stats || {}).deaths || 0) !== t.deaths) return
+  if (got <= 0) { // (called home by the day: it says nothing. And it counts by how much of its time it was out: refused at the door - no webs by the mine - it was no trip at all. Nor one that cut stairs down: the next starts that much lower, its price - deepFace - less by them already; audit)
+    if (dayOver() || expedition() || mineLow() < t.low) return
+    const gone = Math.min(1, (Date.now() - t.at - (asideMs - t.aside)) / 1000 / Math.max(1, tripSecs(t.raw, 1, t.walk))); if (gone < 0.05) return
+    const e = tripReal.get(t.raw) || { f: 1, n: 0 }; tripReal.set(t.raw, Object.assign({}, e, { none: (e.none || 0) + gone })); log('dir', `the ${t.raw} trip brought none - its trips are reckoned at ${tripFactor(t.raw).toFixed(2)} of the estimate now`)
+    return
+  }
+  const me = bot.entity.position; const secs = (Date.now() - t.at - (asideMs - t.aside)) / 1000 + world.walkTicks(me, mem.get().home || me) / 20
+  const est = tripSecs(t.raw, got, t.walk); const f = Math.min(4, Math.max(0.5, secs / est)); const e = tripReal.get(t.raw)
+  tripReal.set(t.raw, { f: e && e.n ? (e.f + f) / 2 : f, n: e ? e.n + 1 : 1 })
+  log('dir', `the ${t.raw} trip: ${got} in ${Math.round(secs)}s, estimated ${Math.round(est)}s - its trips are reckoned at ${tripReal.get(t.raw).f.toFixed(2)} of the estimate now`)
+}
+// (dawn: as a day not yet begun would have it, whatever the hour)
+function tripWorth (dawn = false, only = () => true) { // (only(raw): of those alone)
+  const cs = build.cachedStatus(bot); if (!cs || !cs.need) return null
+  const tot = mats.planFor(bot, cs.need).raw || {}; const today = day.dayNo(bot)
+  let t = dawn ? 0 : world.tod(bot); if (t >= 23000) t -= 24000
+  // (the raws a trip can go for now, then what each alone opens - materials.openedBy: with what its cells take in all, raw already in
+  //  the chests opens its own cells without a trip - 10 short of 100 is 10 cells' worth of a trip, not 100; audit)
+  const goes = r => {
+    const put = notToday.get(r)
+    return !(!only(r) || !mats.hasRoute(r) || (r === 'cactus' && cactusfarm.grows(bot)) || slowTrip.get(r) === today || (put && !(today > put.day)) || (/_log$/.test(r) && r !== 'log' && orchard.expectedLogs(bot, r) >= tot[r]) || (r === 'leather' && herdGrows()) || !(dawn ? !((r === 'clay_ball' && clay.exhausted()) || (r === 'sand' && clay.exhausted('sand'))) : rawFitsDay(r)))
+  }
+  let best = null
+  for (const [r, h] of Object.entries(mats.openedBy(bot, cs.need, tot, goes))) {
+    const unitS = Math.max(UNIT_S, mats.takeCost(r)) // (the raw's own seconds a unit, the look-ahead's table: leather and diamonds are no 2s; audit)
+    // (only what the day still holds: the walk and the work off, the rest at UNIT_S. A spruce wood 480s off is no trip of today's -
+    //  an expedition's, started by its own rule)
+    // (and to a source it KNOWS: a cactus never seen priced as a 96-block search was the best trip of all. Clay and sand have their own banks)
+    const w = tripWay(r); if (!w.src && r !== 'clay_ball' && r !== 'sand') continue
+    const f = tripFactor(r); const units = Math.min(tot[r], 512, r in mats.SPOT_HOLDS && w.src ? mats.SPOT_HOLDS[r] : Infinity, Math.floor(((EVENING - t) / 20 / f - tripSecs(r, 0, w.walk)) / unitS)); if (units < 1) continue
+    const n = h.cells * units / Math.max(h.takes, tot[r]); const secs = f * tripSecs(r, units, w.walk); const per = secs / n + CLOSE_PACE
+    if (!best || per < best.per) best = { raw: r, per, cells: Math.round(n), units, secs: Math.round(secs) }
+  }
+  return best
+}
+// (asked at every turn of a step: the pace first, the plan only when it is slow, and not more than every 15s)
+let slowAt = 0
+function slowerThanATrip () {
+  const p = build.stepPace(); if (p == null || p <= CLOSE_PACE * 1.5 || Date.now() - slowAt < 15000) return null
+  slowAt = Date.now()
+  const b = tripWorth(); return b && p > b.per ? Object.assign(b, { pace: p }) : null
+}
+// THE PACE THE BUILDING ENDED ON IS THE NEXT ROUND'S FIRST WORD, over the night and a restart: what is in stock and close together goes in after a
+// trip as well as before it, but the long trips fit the morning only. Each day found itself slow again when the andesite's eight minutes -
+// 205 cells wait on it - no longer fitted: 21 blocks in 413s and 14 in 229s on 2026-12-23, not one trip. Asked once: a haul, or none, and the
+// step measures anew
+// (A raw whose trips were never timed has to be a quarter better: the morning goes on an estimate, and the one trip timed took half as long
+//  again, 2026-12-23. And the pace of this build, not of the one before it; audit)
+// THE PACE OF WHOLE ROUNDS, not of the step alone: the step's own pace is what it does between one block and the next, and a step ends when nothing more can go in -
+// 5.3s a block at 10:02 on 2026-12-23, and 162 clay for 38 cells at 14.3s each turned down for it, while the rounds with their walks home and their chests put in 58
+// blocks in 73 minutes. Every trip the build is short of has to be made some time; before the cells in reach are down to a handful a round it is worth the most. The
+// last rounds that brought nothing home, newest first, until they make five minutes; kept over the night and a restart
+const ROUNDS_S = 300
+function noteRound (name, secs, placed) {
+  const l = (mem.get().buildRounds || []).filter(r => r.job === name).slice(-7); l.push({ job: name, s: Math.round(secs), n: placed, dry: buildDry(name, false) }); mem.set('buildRounds', l)
+}
+// (WITH NOTHING TO PLACE a round measures nothing: once there is something again, those rounds go. Five empty ones before the tulips came home read as
+//  "186s a block", and with 27 tulips, 16 more and 45 pots in the chests the next expedition was booked over them, 2026-12-24 01:08)
+// (only a round that says it was not: one from before the mark was kept says nothing, and the five on record are those very ones; audit)
+const realRounds = () => (mem.get().buildRounds || []).filter(r => r.dry === false)
+function dropDryRounds () { mem.set('buildRounds', realRounds()) }
+// (WIPED BY EVERY TRIP, for what it brings goes in before the next is judged - but a trip of nights out is asked about once a day, in its first round, and
+//  the day before ended with a trip more often than not: no pace, no question. The last one measured stands in for it there)
+// (the empty rounds go BEFORE the pace is kept: a day's trip out of a dry build comes here first, and kept their 186s a block as the last one measured - for days; audit)
+function roundsAnew () { dropDryRounds(); const l = mem.get().buildRounds || []; const job = l.length ? l[l.length - 1].job : null; const s = job ? roundPace(job) : null; if (s) mem.set('roundPaceWas', { job, s }); mem.set('buildRounds', []) }
+function lastPace (name) { const w = mem.get().roundPaceWas; return roundPace(name) || (w && w.job === name ? w.s : null) }
+// THE BUILD OUT OF BLOCKS IT CAN PLACE (the last step found nothing doable, or nothing for it was in the chests): no pace to weigh a trip against - its last rounds' says how
+// it went while there was something to place. 475 cells waited on supplies, and the moss for 52 of them, 44.9s each, would have stood behind the morning's 37.4s for another day,
+// 2026-12-23 23:00. Held in memory over the night; a block placed, a trip that brought something or an expedition come home ends it
+// (OF THE DAY IT WAS SEEN ON: the night's mine, the evening's crafts and the cells given up till tomorrow make a morning of their own - its first step, seconds when there is
+//  nothing, says it anew before a trip of days is booked. The far trees' question alone keeps it over the night: asked again as the trip leaves at dawn; audit)
+function buildDry (name, today = true) { const d = mem.get().buildDry; return !!d && d.job === name && (!today || d.day === day.dayNo(bot)) }
+// (the day's one question asked anew as it runs dry: the morning's answer was for a build that went on) -> true: just run dry, the question is open
+function setDry (name, dry) {
+  if (!dry) {
+    if (mem.get().buildDry) { mem.set('buildDry', null); dropDryRounds() }
+    // (and the trip booked for it goes with it: it waits on food, on daylight, and the build has blocks again meanwhile; audit)
+    const ft = mem.get().farTrip; if (ft && ft.dry && !expedition()) { mem.set('farTrip', null); log('dir', `${ft.raw}: the build has something to place again - its far trip is off, asked anew when it runs out`) }
+    return false
+  }
+  if (buildDry(name)) return false
+  mem.set('buildDry', { job: name, day: day.dayNo(bot) }); mem.set('longLeadDay', null); log('dir', `${name}: nothing left that can be placed with what is in stock - a trip for what it waits on is worth its walk now`)
+  return !mem.get().farTrip && !expedition()
+}
+// (what the furnaces are at for the build comes out in minutes: no trip of days for want of it; audit)
+function buildCooking () {
+  try { const cs = build.cachedStatus(bot); return !!cs && Object.keys(mats.planFor(bot, cs.need || {}).demand || {}).some(n => n !== 'fuel' && smelt.inFlight(n) > 0) } catch { return false }
+}
+function roundPace (name) {
+  let s = 0; let n = 0
+  for (const r of (mem.get().buildRounds || []).slice().reverse()) { if (r.job !== name) break; if (r.dry === undefined) continue; s += r.s; n += r.n; if (s >= ROUNDS_S) break }
+  return s >= ROUNDS_S / 2 ? s / Math.max(1, n) : null
+}
+// A TRIP WITH NIGHTS OUT, to its land or into country not seen (which may find nothing), is days without a block: gone on when the rounds have come down to less than it is worth - its walk and a day's
+// look round over the cells the plant opens, dearer by each such walk that brought none - and never while the building goes well
+function leadPays (raw, L, tot) {
+  const cs = build.cachedStatus(bot); if (!cs) return false
+  // (out of blocks: a known source is gone for; country not seen, which may hold none, only when it is cheaper than the best trip a day holds)
+  const dry = buildDry(cs.name); const day1 = dry && L.lead ? tripWorth(true) : null // (a whole day's: at dusk no trip fits any more, and country not seen was gone for with clay at 37s a cell for the morning; audit)
+  const p = dry ? (day1 ? day1.per : Infinity) : lastPace(cs.name); if (!p) return false
+  const h = (mats.openedBy(bot, cs.need, tot, r => r === raw) || {})[raw]; if (!h || !h.cells) return false
+  const secs = (world.walkTicks(bot.entity.position, L) + world.walkTicks(L, mem.get().home || L) + 12000) / 20; const per = secs * (1 + forage.farTrips(raw)) / h.cells + CLOSE_PACE
+  log('dir', `${raw}: ${L.lead ? 'no land of it seen yet - by' : 'it grows in'} the ${L.biome} ${Math.round(L.d)}b off ~${Math.round(secs)}s for ${h.cells} cells, ${per.toFixed(1)}s each, ${dry ? day1 ? `the build out of blocks, the best day's trip ${p.toFixed(1)}s a cell${p > per ? '' : ': that first'}` : 'the build out of blocks: gone for' : `the rounds ${p.toFixed(1)}s a block${p > per ? '' : ': building on'}`}`)
+  return p > per ? per : 0 // (its price, for the choice between two)
+}
+// A WOOD'S FAR TRIP ASKED THE SAME: priced by a tree on record beside home, that tree was gone, and the trip went on by itself to a grove 1411b off - days out for 7 spruce
+// logs, 22 cells, with a block going in every 15s, 2026-12-23 15:14. For the walk still ahead (onwardSecs: the trip may be under way), its trees on record: no look round.
+// No pace measured, or cells that wait on more than the wood: it goes, as before
+function farLogsPay (raw, L) {
+  // (THE BUILD WAITS ON IT: what holds the band or the castle's own way is not weighed by the few cells it is itself - and the pace on record is of rounds before the wait: short
+  //  rounds between other trips never make a new one, and the wood would be put off every day; audit)
+  const w = mem.get().buildWaiting; if (w && (mats.getPlanner(bot).plan({ [w]: 1 }).raw || {})[raw] > 0) return true
+  const cs = build.cachedStatus(bot); if (cs && buildDry(cs.name, false)) return true // (nothing else to place: the trees on record are gone for)
+  const p = cs && cs.need && lastPace(cs.name); const home = mem.get().home; if (!p || !home || !L) return true
+  const tot = mats.planFor(bot, cs.need).raw || {}; const h = (mats.openedBy(bot, cs.need, tot, r => r === raw) || {})[raw]; if (!h || !h.cells) return true
+  const secs = tripFactor(raw) * tripSecs(raw, tot[raw] || 1, onwardSecs(bot.entity.position, L, home) * 20); const per = secs / h.cells + CLOSE_PACE
+  if (p > per) return true
+  log('dir', `${raw}: the far trees are ~${Math.round(secs)}s for ${h.cells} cells, ${per.toFixed(1)}s each, the rounds ${p.toFixed(1)}s a block: building on`)
+  return false
+}
+// THE CHESTS WITHIN THE WITHDRAW'S WALK, or home first: past it a withdraw opens none of them. False: they are still out of reach
+async function toTheChests (why, stop = dayStop) {
+  if (!(mem.get().chests || []).length || base.chestWithinWalk(bot)) return true
+  log('dir', `${why} - the chests are past the withdraw's walk (${Math.round(base.distHome(bot))}b from home): home first`)
+  await base.goHome(bot, { shouldStop: stop }).catch(() => null)
+  return base.chestWithinWalk(bot)
+}
+// ON TO THE NEXT LEAD, or home: leadPays' question again at every lead after the first, for what going on adds - the walk there and home from there, less the walk
+// home from here, which is made either way - dearer by each look that showed nothing. Asked once at the start, the way to a desert went on from savanna to savanna:
+// three looks a few hundred blocks apart, then 1212 on with 1840 home behind it, 2026-12-23 13:35. (No pace or no cells known: the nights bound it, as before)
+function onwardSecs (from, L, home) { const w = world.walkTicks; const to = { x: L.x, y: from.y, z: L.z }; return Math.max(0, w(from, to) + w(to, home) - w(from, home)) / 20 }
+function leadGoesOn (e, L) {
+  const home = mem.get().home; const looks = (e.searched || []).length; const cs = build.cachedStatus(bot); const p = cs && lastPace(cs.name); if (!home || !p) return true
+  // (NOTHING ELSE TO PLACE: no rounds to go home to - farLogsPay's own answer. Weighed against the pace of rounds long over, the search for the cactus that a hundred cells of the last 166 wait on was
+  //  given up 3000 blocks out, a savanna behind it, after one look; 2026-12-24 08:51. The nights bound it)
+  if (buildDry(cs.name, false)) return true
+  const h = (mats.openedBy(bot, cs.need, mats.planFor(bot, cs.need).raw || {}, r => r === e.raw) || {})[e.raw]; if (!h || !h.cells) return true
+  const secs = onwardSecs(bot.entity.position, L, home); const per = secs * (1 + looks) / h.cells + CLOSE_PACE
+  if (p > per) return true
+  log('dir', `expedition for ${e.raw}: the ${L.biome} at ${L.x},${L.z} is ~${Math.round(secs)}s more after ${looks} looks for nothing - ${per.toFixed(1)}s a cell for ${h.cells} cells, the rounds ${p.toFixed(1)}s a block`)
+  return false
+}
+function slowSinceLast (name) {
+  const p0 = mem.get().buildPace; const rp = roundPace(name); const step = p0 && (!p0.job || p0.job === name) ? p0.s : 0
+  const k = { s: Math.max(step, rp || 0) }; if (k.s <= CLOSE_PACE * 1.5) return null
+  const b = tripWorth(); const asked = b ? b.per * (tripReal.has(b.raw) ? 1 : 1.25) : Infinity
+  log('dir', `${k.s > step ? `the last rounds went at a block every ${k.s.toFixed(1)}s all in (the step ${step ? 'at ' + step.toFixed(1) + 's' : 'none'})` : `the last step ended on a block every ${k.s.toFixed(1)}s`} - ${b ? `the best trip now: ${b.units} ${b.raw} (~${b.secs}s) for ${b.cells} cells, ${b.per.toFixed(1)}s each with the placing${k.s > asked ? ': that first' : asked > b.per && k.s > b.per ? ' - never timed, not enough better' : ''}` : 'no trip fits now'}`)
+  if (!b || k.s <= asked) return null
+  mem.set('buildPace', null); roundsAnew()
+  return Object.assign(b, { pace: k.s })
+}
+function tripFitsDay (raw) {
+  if (world.phase(bot) !== 'day' || dayStop()) return false
+  // (THE OBSIDIAN'S DAY IS ITS PICKAXE'S FIRST: judged by the walk to the lava alone, the trip set out at tod 7100 with neither
+  //  iron nor diamonds, four times in a night - 242s of the building day, dusk, nothing, 2026-12-23 02:10. Down the mine and back,
+  //  a trip's work for each; what day is left after goes to the lava, or the next day does)
+  const pt = raw === 'obsidian' ? pickTrips() : 0
+  if (pt) {
+    const me = bot.entity.position; const home = mem.get().home || me; const m = mem.get().mine; const at = m && (m.cursor || m.entrance)
+    let t = world.tod(bot); if (t >= 23000) t -= 24000
+    const walk = at ? world.walkTicks(me, at) + world.walkTicks(at, home) : 2 * world.walkTicks({ x: 0, y: 0, z: 0 }, { x: 96, y: 96, z: 0 })
+    return EVENING - t > walk + TRIP_WORK * pt
+  }
+  const me = bot.entity.position; const home = mem.get().home || me
+  // (the stairs still to dig to a deep ore are in its price, not in its fit: what a day digs of them is there for the night's trip. With them in, redstone fitted the first
+  //  minute of the morning and no other, and an idle day looked for dead bushes instead; audit)
+  const tw = tripWay(raw); const { src, back } = tw; const walk = tw.walk - tw.dig
   // (searched out round home and no land to go to: no trip fetches it - read as an unknown source's 96-block search, the round
   //  said "11 allium first, while the day is young" and the gather refused it the same second, 2026-11-15 13:22)
   //  (plants only - gatherRaw's own refusal: a species log searched out round home still reads as a search, the chop's
   //  too-far outcome is what starts its expedition; audit F72-1)
   if (!src && forage.exhausted(raw) && (forage.spec(raw) || {}).kind === 'plant') return false
-  const walk = src ? world.walkTicks(me, src) + world.walkTicks(src, home) : world.walkTicks(me, home) + 2 * world.walkTicks({ x: 0, y: 0, z: 0 }, { x: 96, y: 0, z: 0 })
   const roundHome = !!src && world.dist2(src, home) <= 32 && world.dist2(me, home) <= 32
+  // (THE WORK DONE BEFORE THE TURN HOME: from ~330b out homeByDark's margin, which grows with the walk, ends the trip before the evening would - set out by the evening
+  //  alone, a trip from 600b got half its work's time. One margin for the start and the turn)
+  const end = roundHome ? 12000 : Math.min(EVENING, 12900 - world.homeMargin(back))
   // (a species log known past half a day's walk is an expedition's - the chop's too-far starts it; the day's fit is not the
   //  question, only a real stretch of the day left, as the expedition start asks; audit)
-  if (/_log$/.test(raw) && src && world.walkTicks(me, src) > DAYLIGHT_TICKS / 2) return world.ticksUntilNight(bot) > 2400
+  // (past what ANY day holds, there and back with the work - not "half a day one way": between the two, 720-920b out, a grove was
+  //  no day's trip and no expedition's either, and its wood was never fetched)
+  // (and by the chop's own sum - gather.chopTrip: what it refuses as too far is not chosen here, and what no day holds by it is the expedition's; audit)
+  const chop = /_log$/.test(raw) && src && gather.chopAsks(raw, me, src) ? gather.chopTrip(me, src, home) : 0
+  if (/_log$/.test(raw) && src && (walk + TRIP_WORK > end || chop > DAWN_TICKS)) return world.ticksUntilNight(bot) > 2400
+  if (chop > world.ticksUntilNight(bot)) return false
   let t = world.tod(bot); if (t >= 23000) t -= 24000
-  return (roundHome ? 12000 : EVENING) - t > walk + TRIP_WORK
+  return end - t > walk + TRIP_WORK
 }
-// heading home: keep walking through dusk; only real night (mobs) stops a trip that is still long
+// heading home: through the dusk only from where the dusk's own rule would still set out (DUSK_HOME) - further out the night falls on
+// the way whatever the walk does, and the dusk is for the bed or the hole, not for the road. Walked on till dark 438b out, no bed, no
+// armour, it dug in at hp 9 with a spider and a zombie on it: dead 400b from home, 2026-12-23 16:38
+const DUSK_HOME = 220
+const STONE_TOOL = { stone_pickaxe: [3, 2], stone_axe: [3, 2], stone_sword: [2, 1], stone_shovel: [1, 2], stone_hoe: [2, 2] } // [cobblestone, sticks] each
 // (and at the hurt line, when food would mend it or might be found: at hp 4 the trek walked on into a river and drowned,
 //  2026-09-27 - the director heals or finds food first)
 function hutNearlyUp () { const s = hut.status(bot); return !!s && s.done >= s.total * 0.9 }
-function homewardStop () { return taskCancelled() || (world.isNight(bot) && (!mem.get().home || world.dist2(bot.entity.position, mem.get().home) > 48)) || tooHurt() } // (tooHurt: the one hurt rule - at hp 4 the trek walked on into a river and drowned, 2026-09-27)
+// HUNGRY OR HURT WITH NOTHING TO EAT: why food comes first, or null - one rule for the choice and for the walk under way
+function hungerCall () {
+  const pack = inv.foodPoints(bot); if (pack >= 6) return null
+  if (bot.food <= 10) return `hungry (food ${bot.food}, pack ${pack} pts)`
+  return bot.health < 12 && bot.food < inv.REGEN_FOOD ? `hurt (hp ${Math.round(bot.health)}) and hunger ${bot.food} - need food to heal` : null
+}
+// (a search that found nothing holds the next one back - until there is game in view somewhere else)
+const FOOD_MOVED = 48
+function foodHeld () { const f = failures.food; return held('food') && !(f && f.x != null && world.dist2(f, bot.entity.position) >= FOOD_MOVED && food.prey(bot)) }
+// (THE WALK GIVES WAY TO AN ANIMAL IN VIEW: chosen at hp 19, the walk home of 2400b went on at hp 7, no meal in the pack, and asked nothing till dusk or the hurt line, 2026-12-24 07:48)
+function gameCalls () { return !!hungerCall() && world.phase(bot) === 'day' && food.prey(bot) && !foodHeld() }
+function homewardStop () { return taskCancelled() || gameCalls() || (world.phase(bot) === 'dusk' && !!mem.get().home && world.dist2(bot.entity.position, mem.get().home) >= DUSK_HOME) || (world.isNight(bot) && (!mem.get().home || world.dist2(bot.entity.position, mem.get().home) > 48)) || tooHurt() } // (tooHurt: the one hurt rule - at hp 4 the trek walked on into a river and drowned, 2026-09-27)
 // Deep under the ground HERE - eight blocks of rock over the head, as a mine or a cave is. Measured against home's height
 // it called any roofed hole 2000 blocks from home at sea level "underground": the night's bunker (two deep) became a
 // night mine, and the bot walked out into a creeper and three zombies in two minutes (2026-09-27).
@@ -169,9 +506,16 @@ function underground () {
   return rock >= 8
 }
 
+// UNDER THE ROCK WITH A HOSTILE ABOUT: the walk to the safehouse climbs out first (move.surface), past it. Dug in at hp 3 in
+// the mine, a skeleton round the corner, "-> heal" walked for the safehouse 96 over: "underground at y23 - heading up first",
+// out of the hole and shot dead 1s later, the iron armour lost, 2026-11-15 23:34. A player in that hole eats and waits. ONE
+// test for the rests that would walk there - heal and recover (audit F95-1)
+function pinnedBelow () { return underground() && reflex.hostiles(16).some(h => h.e.name !== 'bat') }
+function pinnedSay (what) { log('dir', `hp ${Math.round(bot.health)} under the rock with ${reflex.hostiles(16).filter(h => h.e.name !== 'bat').map(h => h.e.name).join(', ')} about - ${what} here, not walking out past it`) }
+
 function note (name, ok) {
   if (ok) delete failures[name]
-  else { const f = failures[name] || (failures[name] = { n: 0, at: 0 }); f.n++; f.at = Date.now(); f.day = day.dayNo(bot) }
+  else { const f = failures[name] || (failures[name] = { n: 0, at: 0 }); f.n++; f.at = Date.now(); f.day = day.dayNo(bot); if (bot.entity) { f.x = Math.round(bot.entity.position.x); f.z = Math.round(bot.entity.position.z) } }
 }
 // A task that just failed steps aside until the world changes (time passing is the change here:
 // position, daylight, inventory differ after other work). Backoff grows with repeated failure.
@@ -179,16 +523,39 @@ function note (name, ok) {
 // succeed" four times over, the watchdog's alarm, a backoff for nothing (late in the day, 25-64 from home; audit
 // 2026-09-28). One gate: a day chore whose stop holds waits, said once. (Survival - food, graves, tools, the bed - is
 // never held here; the castle's step does its home work first and minds its own stop.)
-const DAY_TASKS = new Set(['fillCraters', 'fillFreshCraters', 'farm', 'harvest', 'hydrate', 'levelFarm', 'levelYard', 'fixWater', 'lightBase', 'plant', 'orchardHarvest', 'caneFarm', 'pen', 'spareKit', 'fillShaft', 'cook', 'ironTrip', 'tidy', 'siteTidy'])
+const DAY_TASKS = new Set(['fillCraters', 'fillFreshCraters', 'farm', 'harvest', 'hydrate', 'levelFarm', 'levelYard', 'fixWater', 'lightBase', 'plant', 'orchardHarvest', 'caneFarm', 'cactusFarm', 'honey', 'mossBed', 'pen', 'cowPen', 'spareKit', 'fillShaft', 'cook', 'ironTrip', 'tidy', 'siteTidy'])
 const lateSaid = new Map()
 // held(name): may decide() offer it now? Not while backing off from failures (cooling), nor a day chore once its stop holds.
 // (cooling keeps its one meaning - "it failed recently": the recover rule reads cooling('food') as that evidence; audit)
 function held (name) {
-  if (DAY_TASKS.has(name) && dayStop()) {
+  // (the day's own end, never the last task's cancel: asked in the decision right after the hideout had called one off, every chore of the
+  //  morning was "late in the day" and the castle round went out at hp 16 with a skeleton 4b off, 2026-12-23 17:18)
+  if (DAY_TASKS.has(name) && dayOver()) {
     if (Date.now() - (lateSaid.get(name) || 0) > 10 * 60000) { lateSaid.set(name, Date.now()); log('dir', `late in the day - ${name} waits for the morning`) }
     return true
   }
+  if (AFTER_TRIP.has(name) && youngTrip()) return true
   return cooling(name)
+}
+// WHAT FITS ONLY THE YOUNG DAY GOES BEFORE WHAT FITS ANY HOUR OF IT: with nothing left to place, a trip past the grounds is owed today and fits now - the chores by home wait for it, and
+// are done after. The lava 210 off fits a start before tod ~5900: the dawn's sand and cactus took till 6100, the day before it a tidying - two days, and one obsidian short, 2026-12-24
+const LOOT_MS = 15000 // (one round of picking up)
+const AFTER_TRIP = new Set(['plant', 'orchardHarvest', 'caneFarm', 'cactusFarm', 'honey', 'mossBed', 'tidy', 'siteTidy', 'levelYard', 'spareKit'])
+// (ONLY WHAT WOULD BE MISSED: a trip to the mine fits till the afternoon, and held for that the farms that feed the build waited the whole day. The chores' own time, as that dawn's took it, against
+//  what is left to the trip's last start - and any raw's that is so, not the best trip's alone: with a tree by home the best, the lava behind it was lost; audit 363)
+const CHORES_T = 6000
+const wouldMiss = r => { if (emptyToday(r)) return false; const w = tripWay(r).walk; if (w <= TRIP_WORK) return false; let t = world.tod(bot); if (t >= 23000) t -= 24000; return EVENING - t - w - TRIP_WORK < CHORES_T }
+let youngAt = 0; let youngRaw = null; let youngSaid = ''
+function youngTrip () {
+  if (world.phase(bot) !== 'day' || cooling('castle') || expedition()) return null
+  if (Date.now() - youngAt < 10000) return youngRaw
+  youngAt = Date.now(); youngRaw = null
+  try {
+    const cs = build.cachedStatus(bot); if (!cs || !buildDry(cs.name, false) || base.distHome(bot) > 64) return null
+    const b = tripWorth(false, wouldMiss); if (b) youngRaw = b.raw
+  } catch (e) { log('dir', 'the young day\'s trip threw: ' + e.message) }
+  if (youngRaw && youngSaid !== youngRaw + day.dayNo(bot)) { youngSaid = youngRaw + day.dayNo(bot); log('dir', `${youngRaw}: its trip fits only the young day - the chores by home after it`) }
+  return youngRaw
 }
 // (A NEW DAY is the world changed: a failure of the evening before - the castle round at dusk with nothing that fits the
 //  hour, "did not succeed" - kept the castle cooling into the dawn after the night was slept through, an iron trip for
@@ -307,7 +674,7 @@ async function deepInHut () {
 }
 // A hostile at our level for the hideout's reckoning: a walker within 6 up or down, a SHOOTER within 12 - from the slope over
 // the farm a witch 7+ above threw down on a bot it no longer counted "about", the harvest went out to it, 2026-10-07 05:46
-function levelWithUs (h) { return Math.abs(h.e.position.y - bot.entity.position.y) < (reflex.RANGED.has(h.e.name) ? 12 : 6) }
+function levelWithUs (h) { return Math.abs(h.e.position.y - bot.entity.position.y) < (reflex.shoots(h.e) ? 12 : 6) }
 // boxed into a pit it cannot walk out of - walls two high on all four sides - and unable to see us (decide's rule 0 has the
 // history). ONE rule for going into the hideout and for coming out of it: the wait inside counted the pitted mobs decide
 // leaves out, so a zombie at the door that then left still cost the full four minutes while pillagers sat in their hole
@@ -341,7 +708,7 @@ function missingKit () {
   if (base.distHome(bot) < 24 && inv.items(bot).filter(i => build.FILLER_ITEMS.test(i.name)).reduce((n, i) => n + i.count, 0) < 16) out.push('filler')
   // a boat, once the land here has been found to need one (stood at the water with none, and swam: drowned killed it
   // swimming to the sand on an islet, 2026-09-23) - made at home with the tools, carried like them
-  if (mem.get().wantBoat && !require('./boat').boatItem(bot)) out.push(craft.preferredWood(bot, 5) + '_boat')
+  if (mem.get().wantBoat && !(b => b.boatItem(bot) || b.inBoat(bot) || b.beside(bot, { own: true }))(require('./boat'))) out.push(craft.preferredWood(bot, 5) + '_boat')
   // the bow and its arrows, when the chest holds them: shooters are shot back, not walked into (two bows and fifteen
   // arrows sat in the chest while a pillager patrol camped the safehouse, 2026-09-25)
   // (only within the chest's reach: far out, "missing" a bow at home beat the walk home ten times over, audit #23)
@@ -371,13 +738,42 @@ function arrowCrafts (bankNear) {
 // A GRAVE STILL COVERED by what killed us: a shooter in tracking range of it; a shooter's own grave for its first three minutes
 // (the patrol is still there - unseen from 80 blocks; the death record says who: d.by); a creeper at it; and by night any
 // grave not a few steps off. The second pillager death of 2026-10-02 was the walk back, at dusk, into the same patrol
+// NOTHING WORTH LOSING GOES BACK WITH ME: armour in the grave and none on me - the body walking back carries what a death
+// costs nothing to lose, the grave holds what it cost to make. A shooter by the grave is no reason to wait then: the
+// skeleton that killed the bot in the mine held the grave "covered" three minutes, the walk back down was stopped by it 32
+// blocks over the grave, climbed 50 out, and the iron helmet, chestplate and boots were never reached, 2026-11-15 23:34-
+// 23:52. A creeper is (it blows the grave's items up), and the night is (the walk over the top)
+// WHAT THE CHESTS AT HOME HOLD FOR THE WALK BACK TO A GRAVE (pure): the blade, the pickaxe and the shield the pack lacks - the
+// best banked of each - blocks for a wall and a hole, a meal. The spare set lies there for this very walk, but a bare body let
+// through for its armour's sake (armourBack) went past it: shot dead twice in the mine with nothing in hand, a stone sword, a
+// stone pickaxe and 7000 cobblestone two blocks from the bed, the iron armour given up for it (2026-12-23 01:32, 01:33).
+// have: { sword, pickaxe (tiers, 0 none), shield, blocks, meals }; bank: name -> count -> [[name, n]]
+const GRAVE_BLOCKS = 32
+function graveKit (have, bank) {
+  const out = []; const best = kind => ['netherite', 'diamond', 'iron', 'stone', 'golden', 'wooden'].map(m => m + '_' + kind).find(n => bank[n] > 0)
+  for (const kind of ['sword', 'pickaxe']) { const n = !have[kind] && best(kind); if (n) out.push([n, 1]) }
+  if (!have.shield && bank.shield > 0) out.push(['shield', 1])
+  if (have.blocks < 16) { const n = ['cobblestone', 'cobbled_deepslate', 'dirt'].find(q => bank[q] >= 16); if (n) out.push([n, Math.min(bank[n], GRAVE_BLOCKS - have.blocks)]) }
+  if (have.meals < 2) { const n = ['cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken', 'bread'].find(q => bank[q] > 0); if (n) out.push([n, Math.min(bank[n], 4)]) }
+  return out
+}
+function armourBack (g0) { return !!g0 && !Object.values(inv.wornArmor(bot)).some(Boolean) && (g0.valuable || []).some(n => /_(helmet|chestplate|leggings|boots)$/.test(n)) }
 function coveredGrave (g0) {
   if (!g0 || !bot.entity) return false
   const steps = world.dist3(g0, bot.entity.position) < 10
-  if (!steps && g0.by && reflex.RANGED.has(g0.by) && Date.now() - (g0.t || 0) < 3 * 60000) return true
+  // (A SHOOTER THAT KILLED THE FIRST TRY IS A KNOWN ONE: the bare body's leave to walk past it - nothing to lose, the armour to
+  //  win - is for the first try only. The second went straight back into the same skeleton 73s later, dead in the same cell,
+  //  the iron armour given up for it, 2026-12-23 01:33. From then the ordinary rule, by that killer and its hour)
+  const shot = !!g0.mobTries && !!g0.mobBy && reflex.RANGED.has(g0.mobBy)
+  const bare = armourBack(g0) && !shot; const by = shot ? g0.mobBy : g0.by; const at = shot ? g0.mobAt : g0.t
+  if (!bare && !steps && by && reflex.RANGED.has(by) && Date.now() - (at || 0) < 3 * 60000) return true
   if (!steps && world.phase(bot) === 'night') return true
-  return Object.values(bot.entities).some(e => e && e.position && ((reflex.RANGED.has(e.name) && e.position.distanceTo(g0) < 20) || (e.name === 'creeper' && e.position.distanceTo(g0) < 12)))
+  return Object.values(bot.entities).some(e => e && e.position && ((!bare && reflex.shoots(e) && e.position.distanceTo(g0) < 20) || (e.name === 'creeper' && e.position.distanceTo(g0) < 12)))
 }
+// THE BUILD WAITS ON ORE ONLY AN IRON PICKAXE TAKES - redstone, diamond: then the pickaxe is gear a trip is made for. It was made of what iron was left over,
+// none was after the armour, and 13 redstone under 42 cells of the castle had no pickaxe to go for them, 2026-12-24
+// (and only with the shield, the chest and the head on: bare, the first ingots out of the furnace would be a pickaxe again, not the chestplate's)
+function pickWaits () { const w = inv.wornArmor(bot); const on = it => !!it && /^(iron|diamond|netherite)_/.test(it.name); return inv.hasShield(bot) && on(w.torso) && on(w.head) && inv.toolTier(bot, 'pickaxe') < 3 && base.bankCount('iron_pickaxe') === 0 && ((mem.get().orchardPlan || {}).deep || 0) > 0 }
 function ironWanted () {
   const w = inv.wornArmor(bot)
   const out = []
@@ -394,9 +790,10 @@ function ironWanted () {
   //  waited behind 13 more ingots of leggings and boots, 0 placed a round, 2026-10-02)
   //  (shears: wool shorn, never the flock killed - 2026-09-29; a WORN banked pair is none - forage.ensureShears marks it)
   if (shearsWanted()) out.push('shears')
+  if (pickWaits()) out.push('iron_pickaxe') // (before the legs and the feet, as the shears)
   if (rank(w.legs) < 4) out.push('iron_leggings')
   if (rank(w.feet) < 4) out.push('iron_boots')
-  if (inv.toolTier(bot, 'pickaxe') < 3) out.push('iron_pickaxe')
+  if (inv.toolTier(bot, 'pickaxe') < 3 && !out.includes('iron_pickaxe')) out.push('iron_pickaxe')
   if (inv.toolTier(bot, 'sword') < 3) out.push('iron_sword')
   return out
 }
@@ -418,16 +815,19 @@ function ironStock () { return ironIngots() + ironRaw() }
 // (core: the gear that carries the fights - shield, chest, head (and the bucket, the shears) - not the legs and the feet)
 const LOW_GEAR = new Set(['iron_leggings', 'iron_boots'])
 let ironTripCore = false // (the trip decide() chose: the core's ingots only, or the whole set - audit)
+function coreUnmade () { return ironWanted().some(n => ARMOUR_GEAR.has(n) && !LOW_GEAR.has(n)) }
+// (what a trip for iron is made for, and its iron kept from the build's crafts)
+function tripGear (n) { return ARMOUR_GEAR.has(n) || n === 'shears' || (n === 'iron_pickaxe' && pickWaits()) }
 function gearIronShort (core = false) {
   // (and the shears' two when they are wanted: the build's leaves wait on them, and no other trip brings iron - audit)
-  const need = ironWanted().filter(n => (ARMOUR_GEAR.has(n) || n === 'shears') && !(core && LOW_GEAR.has(n))).reduce((a, n) => a + IRON_COST[n], 0)
+  const need = ironWanted().filter(n => tripGear(n) && !(core && LOW_GEAR.has(n))).reduce((a, n) => a + IRON_COST[n], 0)
   return Math.max(0, need - ironStock())
 }
 // THE GEAR'S IRON KEPT FROM THE BUILD'S CRAFTS: the armour's pieces first - the 14 ingots smelted for the shield, chest and
 // helmet came out of the furnaces at dusk and the window's crafts made two cauldrons of them, the iron trip to start over,
 // 2026-10-06 23:54. Ingots first, then raw; only what the gear still wants, never more than there is.
 function gearIronKeep () {
-  const need = ironWanted().filter(n => ARMOUR_GEAR.has(n) || n === 'shears').reduce((a, n) => a + IRON_COST[n], 0)
+  const need = ironWanted().filter(tripGear).reduce((a, n) => a + IRON_COST[n], 0)
   const ingots = Math.min(need, inv.count(bot, 'iron_ingot') + base.bankCount('iron_ingot'))
   return { iron_ingot: ingots, raw_iron: Math.min(need - ingots, ironRaw()) }
 }
@@ -506,13 +906,16 @@ function baseZone () {
     const xs = f.cells.map(c => c.x); const ys = f.cells.map(c => c.y); const zs = f.cells.map(c => c.z)
     move.setZone('farm', { x1: Math.min(...xs), y1: Math.min(...ys) - 1, z1: Math.min(...zs), x2: Math.max(...xs), y2: Math.max(...ys) + 2, z2: Math.max(...zs) })
   } else move.setZone('farm', null)
+  canefarm.applyZones() // (the cane beds: canefarm.js)
+  cactusfarm.applyZones(); require('./grassway').applyZones() // (and the pots: cactusfarm.js; the grass's stair)
 }
 
 // ---- the decision -------------------------------------------------------------------------
 // a dropped item within 10 (a few steps, the grave rule's reach) on our level that the build still wants: its name, or null.
 // The build's plan is asked only when something lies there (wantedSet works the whole plan out)
 let wantedTest = null
-function wantedDropOf (e) { try { const it = e.getDroppedItem(); return !!it && !!wantedTest && wantedTest(it.name) } catch { return false } }
+// (and that the pack has a place for: leather beside a full one was walked over for 9s, 2026-12-23 07:20)
+function wantedDropOf (e) { try { const it = e.getDroppedItem(); return !!it && !!wantedTest && wantedTest(it.name) && inv.fits(bot, it.name) } catch { return false } }
 function wantedDrop () {
   const near = act.droppedItems(bot, 10).filter(e => Math.abs(e.position.y - bot.entity.position.y) < 4 && !act.skippedDrop(e.id)) // (one the pickup gave up on is not offered again; audit)
   if (!near.length || !build.getJob()) return null
@@ -525,12 +928,26 @@ function wantedDrop () {
 // short of it, a fit, armed bot stays up by its own door for them instead of the bed - spiders only: anything else about,
 // or hurt, and it is the hideout's as ever (and creepers drawn to the door are 20 from the build, not on it)
 const SPIDER_RE = /^(spider|cave_spider)$/
-function stringShort () { try { const need = (build.cachedStatus(bot).need || {}).string || 0; return need > 0 && inv.count(bot, 'string') + base.bankCount('string') < need } catch { return false } }
+// (THE RAW SHORTFALL, as every trip's: asked of the plan's own string alone - laid as string, which this build has none of - the looms, candles and scaffolding short of 35 never
+//  made a spider night, and with no web by the mine nothing else brought it, 2026-12-24. By the stock in hand, not by the round's last plan: the night's own picks count)
+let stringRead = null
+function stringNeeded () {
+  try {
+    const cs = build.cachedStatus(bot); if (!cs || !cs.need) return 0
+    const have = inv.count(bot, 'string') + base.bankCount('string')
+    if (!stringRead || stringRead.have !== have || stringRead.job !== cs.name || Date.now() - stringRead.t > 30000) stringRead = { have, job: cs.name, t: Date.now(), n: (mats.planFor(bot, cs.need).raw || {}).string || 0 }
+    return stringRead.n
+  } catch { return 0 }
+}
+function stringShort () { return stringNeeded() > 0 }
+// (the night for the spiders or for the deep ore: the one that opens more cells - 28 for the string, one for the diamonds. Stone, the webs and the iron keep the mine's; a body down there already is never sent up for it - decide)
+function spidersFirst () { const p = orchardPlan(); const d = deepNight(); return !!p && !!d && (p.stringCells || 0) > d.cells && !stoneShort() && !webNight() && !ironNight() }
 // (never a third night up - phantoms come for a player 3 days unslept; and never with another player online: their bed skips the
 //  night only if every player sleeps, and a bot on guard at its door kept the operator's night from passing; audit)
 function spiderNightRested () { const d = mem.get().sleptDay; return d != null && day.dayNo(bot) - d < 2 }
 function othersOnline () { try { return Object.values(bot.players).some(p => p && p.username && p.username !== bot.username) } catch { return true } }
-function spiderNightFit () { return spiderNightRested() && !othersOnline() && bot.health >= 18 && !!inv.bestWeapon(bot) && (inv.armorPoints(bot) >= 8 || !!inv.offhandShield(bot)) && inv.foodPoints(bot) >= 10 && !!hut.doorApronStep() && hut.shellComplete(bot) }
+// (fed is fed: it stands by its own door, the chests behind it - full at 20 with the pack emptied for the day's blocks, it was no night for spiders, 2026-12-24 06:52)
+function spiderNightFit () { return spiderNightRested() && !othersOnline() && bot.health >= 18 && !!inv.bestWeapon(bot) && (inv.armorPoints(bot) >= 8 || !!inv.offhandShield(bot)) && (bot.food >= 18 || inv.foodPoints(bot) >= 10) && !!hut.doorApronStep() && hut.shellComplete(bot) }
 // THE HIDEOUT'S CALL (step 0 of decide, and the running task's watch - one rule): its why (null: none) and the reads decide
 // goes on with
 // (asked mid-task too: decided only between tasks, a farm visit kept walking back out between flees with a pillager patrol
@@ -551,7 +968,7 @@ function hideoutRead (home, dHome) {
   //  the second evening went to bed from 41b out, 2026-10-04)
   const spiderNightOn = world.phase(bot) !== 'day' && !!home && dHome < (world.phase(bot) === 'dusk' ? 200 : 32) && stringShort() && spiderNightFit() && !held('spiderNight')
   const spidersOnly = around.length > 0 && around.every(h => SPIDER_RE.test(h.e.name)) // (the spider night's own game: no hideout from it)
-  if (around.length && home && dHome < reflex.HIDEOUT_REACH && hut.shellComplete(bot) && (dim || outgunned || bot.health <= reflex.hurtLine()) && !(spiderNightOn && spidersOnly) && !held('hideout')) {
+  if (around.length && home && dHome < reflex.HIDEOUT_REACH && hut.shellComplete(bot) && (((dim || outgunned) && !reflex.beatable(around, dim)) || bot.health <= reflex.hurtLine()) && !(spiderNightOn && spidersOnly) && !held('hideout')) {
     return { aroundAll, around, dim, spiderNightOn, why: `${around.length} hostile${around.length > 1 ? 's' : ''} around home (${around.slice(0, 3).map(h => h.e.name).join(', ')}) - waiting inside` }
   }
   return { aroundAll, around, dim, spiderNightOn, why: null }
@@ -633,7 +1050,10 @@ function decideInner () {
   {
     const loot = wantedDrop()
     // (never out of the safehouse after dark for it, and never below the hurt line - this row is before the heal; audit)
-    if (loot && !aroundAll.some(h => h.d < 16) && !((night || dusk) && move.insideHut(world.feetPos(bot))) && bot.health > reflex.hurtLine() && !held('loot')) return { name: 'loot', why: `${loot} on the ground beside me - the build wants it` }
+    // (AT DUSK ONLY WITH A ROUND AND THE WALK TO THE BED BOTH IN HAND BEFORE NIGHT: round after round for the teardown's dirt took all of a dusk, the bed 33b off was past the dark's walk and the
+    //  night went into the mine, 2026-12-24 13:15. What lies there lies five minutes, and a night slept is over in seconds)
+    const inTime = !dusk || !bed || world.ticksUntilNight(bot) > world.walkTicks(bot.entity.position, bed) + LOOT_MS / 50
+    if (loot && inTime && !aroundAll.some(h => h.d < 16) && !((night || dusk) && move.insideHut(world.feetPos(bot))) && bot.health > reflex.hurtLine() && !held('loot')) return { name: 'loot', why: `${loot} on the ground beside me - the build wants it` }
   }
 
   // 1. night
@@ -643,6 +1063,9 @@ function decideInner () {
     // (ONE night walk limit, for the bed and the mine alike: a 43b walk to the mine in the dark - the bed unreachable, the
     //  builder's walls round it - met two creepers, a witch and a skeleton, and died with an iron pickaxe, 2026-09-28)
     const nightWalk = dusk ? Infinity : 32
+    // (the dusk's walk to the mine's head: as far as mineTheNight lets the dusk find the body from home, one number for the three - at 64 here a body tidying
+    //  28b out on the far side of the house was 75b from the stairs, and went to bed with 43 webs waiting, 2026-12-23 11:33. 96b is 25s of the dusk's 45)
+    const duskWalk = 96
     // (the night is free time for the mine when the build waits on stone: a bed skips it, and the mining then came out of
     //  the building daylight - the hub at 2659 waiting on smooth stone with 9 cobblestone to smelt, 2026-10-03. Short of
     //  stone for the next layers and a mine to work (or none yet: the dusk rule below starts one): mined, not slept)
@@ -652,21 +1075,22 @@ function decideInner () {
     // (home asked for first, as the rules either side do: a mine dug before a home was set - the tools' cobblestone, the
     //  from-nothing start - read home's x off nothing here, and every decide() of that dusk and night threw: no bed, no
     //  bunker, no hut picked, the loop logging its error every 3s till morning)
-    const mineCan = !held('nightMine') && (mm0 ? !!(mm0.entrance && home && world.dist2(mm0.entrance, home) < 48 && world.dist2(bot.entity.position, mm0.entrance) < (dusk ? 64 : 32) && (dusk || !move.insideHut(world.feetPos(bot)))) : dusk) // (the rules below exactly: night needs the night walk and the open air, a new mine dusk; audit)
+    const mineCan = !held('nightMine') && (mm0 ? !!(mm0.entrance && home && world.dist2(mm0.entrance, home) < 48 && (world.dist2(bot.entity.position, mm0.entrance) < (dusk ? duskWalk : 32) || inMineUnder()) && (dusk || !move.insideHut(world.feetPos(bot)))) : dusk) // (the rules below exactly: night needs the night walk and the open air, a new mine dusk; audit)
     // (dusk finds the bot at the site, 40-60 blocks out: "within 32 of home" never held, and the rule never fired; at night,
     //  from home only - the dark walk; audit 2026-10-03)
-    const mineTheNight = (dusk ? dHome < 96 : dHome < 16) && home && mineCan && build.getJob() && build.needsWork(bot) && nightFed() && inv.bestTool(bot, 'pickaxe', 8) && stoneShort() && !held('nightMine') // (a night mine just failed is no reason to refuse the bed; audit)
+    // (IN the mine already is nearer than any walk to it: at its face 113b from home the dusk sent it up and to bed)
+    const mineTheNight = ((dusk ? dHome < duskWalk : dHome < 16) || inMineUnder()) && home && mineCan && build.getJob() && build.needsWork(bot) && nightFed() && inv.bestTool(bot, 'pickaxe', 8) && (mm0 ? nightPays() : stoneShort()) && !held('nightMine') // (a night mine just failed is no reason to refuse the bed; audit)
     // (the night mine chosen at dusk and failed - its walk refused - keeps the dusk's walk to the bed a minute and a half: the
     //  dusk is ~45s, the failure took 30, and night's 32-block limit left the bed 48b off - a bunker dug at the site and the
     //  night waited out, ~9 minutes a bed would have skipped, 2026-10-04)
     const mineFellThrough = !!failures.nightMine && Date.now() - failures.nightMine.at < 90000
-    if (spiderNightOn && !mineTheNight) return { name: 'spiderNight', why: 'night - the build is short of string: up by the door for the spiders, not the bed' }
+    if (spiderNightOn && !inMineUnder() && (!mineTheNight || spidersFirst())) return { name: 'spiderNight', why: 'night - the build is short of string: up by the door for the spiders, not the bed' }
     if (bed && world.dist2(bed, bot.entity.position) < (dusk || mineFellThrough ? 200 : 32) && !mineTheNight && !held('sleep')) return { name: 'sleep', why: `${night ? 'night' : 'dusk'} - my bed is ${Math.round(world.dist2(bed, bot.entity.position))}b away` }
     // a working mine next to home turns the night into mining time: go down at dusk (a short walk)
     {
       const mm = mem.get().mine
       const mineReady = mm && mm.entrance && home && world.dist2(mm.entrance, home) < 48 && inv.bestTool(bot, 'pickaxe', 8) && nightFed()
-      if (mineReady && (dusk || !move.insideHut(world.feetPos(bot))) && world.dist2(bot.entity.position, mm.entrance) < Math.min(64, nightWalk) && !held('nightMine')) return { name: 'nightMine', why: `${night ? 'night' : 'dusk'} - mining through the night in the mine next to home` }
+      if (mineReady && (dusk || !move.insideHut(world.feetPos(bot))) && (world.dist2(bot.entity.position, mm.entrance) < Math.min(duskWalk, nightWalk) || inMineUnder()) && !held('nightMine')) return { name: 'nightMine', why: `${night ? 'night' : 'dusk'} - mining through the night in the mine next to home` }
       // NO MINE AT ALL (the last one abandoned - boxed in, blocked stairs): at dusk, at home, a new one - mining.mineFor sites it
       // (HOME_CLEAR..96 from home). Only an existing mine was ever worked at night, and after an abandon every night was
       // waited out in the safehouse with the build short of cobblestone (2026-10-03)
@@ -675,19 +1099,23 @@ function decideInner () {
     // inside the safehouse with furniture in the pack: set it up (the bed means sleeping, not waiting)
     if (move.insideHut(world.feetPos(bot)) && furnishingInPack().length && !held('furnish')) return { name: 'furnish', why: `night in the safehouse - putting ${furnishingInPack().join(', ')} down` }
     // no bed placed but the safehouse stands: spend the night inside it
-    if (home && dHome < 160 && hut.shellComplete(bot) && !shelter.hasBedItem(bot) && !held('hutNight')) return { name: 'hutNight', why: `${night ? 'night' : 'dusk'} - sheltering in the safehouse` }
+    // (a bed packed for the road is no reason to lie down outside the door, when the bed at home would not do; audit)
+    if (home && dHome < 160 && hut.shellComplete(bot) && (!shelter.hasBedItem(bot) || (bed && dHome < 32)) && !held('hutNight')) return { name: 'hutNight', why: `${night ? 'night' : 'dusk'} - sheltering in the safehouse` }
     // carrying a bed (travelling, moving house): put it down and sleep - it skips the night
-    if (shelter.hasBedItem(bot) && !held('sleepHere')) return { name: 'sleepHere', why: `${night ? 'night' : 'dusk'} - sleeping in the bed i carry` }
+    // (the road's bed not with other players on: a night they are up for is not skipped, and was lain out in the open; audit)
+    if (shelter.hasBedItem(bot) && !boat.swimming(bot) && !boat.inBoat(bot) && !(bed && othersOnline()) && !shelter.bedBeset(bot) && !held('sleepHere')) return { name: 'sleepHere', why: `${night ? 'night' : 'dusk'} - sleeping in the bed i carry` }
     // dusk and home (or the site that will be home) is within a short walk: get there, dig in there
     if (dusk) {
       const j = build.getJob()
       if (!home && j && world.dist2(bot.entity.position, j.origin) < 220 && world.dist2(bot.entity.position, j.origin) > 40 && !held('setHome')) return { name: 'setHome', why: `dusk - the build site is ${Math.round(world.dist2(bot.entity.position, j.origin))}b away, getting there before dark` }
-      if (home && dHome > 24 && dHome < 220 && !tooHurt() && !held('goHome')) return { name: 'goHome', why: `dusk - home is ${Math.round(dHome)}b away` }
+      if (home && dHome > 24 && dHome < DUSK_HOME && !tooHurt() && !held('goHome')) return { name: 'goHome', why: `dusk - home is ${Math.round(dHome)}b away` }
     }
     const m = mem.get().mine
     const mineHere = m && (!home || world.dist2(m.entrance, home) <= 96)
     if (mineHere && inv.bestTool(bot, 'pickaxe', 4) && nightFed() && world.dist2(m.cursor, bot.entity.position) < 150 && (dusk || underground() || world.dist2(m.entrance, bot.entity.position) < nightWalk) && !held('nightMine')) return { name: 'nightMine', why: 'night - working the mine underground' }
-    if (underground() && inv.bestTool(bot, 'pickaxe', 4) && !held('nightMine')) return { name: 'nightMine', why: 'night and already underground' }
+    // (a mine to be underground IN: ashore by night under a cliff, 3519b from home, it set out for the mine at home - 2 minutes up a cave through a spider and two creepers, 2026-12-24 11:55.
+    //  Too far for this night: dug in, below)
+    if (underground() && (!m || world.dist2(m.cursor || m.entrance, bot.entity.position) < 150) && inv.bestTool(bot, 'pickaxe', 4) && !held('nightMine')) return { name: 'nightMine', why: 'night and already underground' }
     // afloat at night (a walk that ended in the sea): no bunker is dug in water and "staying put" there is treading
     // water until something drowns us - make for land (by boat when it is far)
     if ((boat.swimming(bot) || boat.inBoat(bot)) && !held('ashore')) return { name: 'ashore', why: 'night and afloat - making for land' }
@@ -712,7 +1140,7 @@ function decideInner () {
   //  blocks out for acacia to make a wooden pickaxe while the 187-item grave's twelve minutes ran out 60 blocks from home,
   //  2026-10-03. By day, uncovered, the trip's caution on - the reflex's cover and flight as on any trip)
   const graveArms = gg => !!gg && !!mem.get().home && world.dist2(gg, mem.get().home) < 96 && (gg.valuable || []).some(n => /_(sword|axe)$/.test(n)) && !Object.keys(base.bankCounts()).some(n => /_(sword|axe)$/.test(n)) && world.phase(bot) === 'day'
-  if (g && !held('grave') && (inv.bestWeapon(bot) || world.dist3(g, bot.entity.position) < 10 || graveArms(g)) && !graveCovered(g)) return { name: 'grave', why: `grave ${Math.round(world.dist2(g, bot.entity.position))}b away with ${g.items} items` }
+  if (g && !held('grave') && (inv.bestWeapon(bot) || world.dist3(g, bot.entity.position) < 10 || graveArms(g) || armourBack(g)) && !graveCovered(g)) return { name: 'grave', why: `grave ${Math.round(world.dist2(g, bot.entity.position))}b away with ${g.items} items` }
 
   // 2a. our bed is not our spawn (another player slept on the account; the bed was moved): used by day, at once - a death
   //     sent the bot to someone else's base 1500 blocks from its grave while it waited for night (2026-10-02)
@@ -730,9 +1158,8 @@ function decideInner () {
 
   // 3. hunger with nothing to eat (a full belly and an empty pack is not an emergency - animals met
   //    along the way top the pack up, and the farm feeds us long-term)
-  if (packFood < 6 && bot.food <= 10 && !held('food')) return { name: 'food', why: `hungry (food ${bot.food}, pack ${packFood} pts)` }
-  // health only comes back on a full belly (hunger >= 18): hurt + not full = food is the medicine
-  if (bot.health < 12 && bot.food < inv.REGEN_FOOD && packFood < 6 && !held('food')) return { name: 'food', why: `hurt (hp ${Math.round(bot.health)}) and hunger ${bot.food} - need food to heal` }
+  { const why = hungerCall(); if (why && !foodHeld()) return { name: 'food', why } }
+  // (health only comes back on a full belly, hunger >= 18: hurt + not full = food is the medicine - hungerCall)
   // badly hurt, nothing to eat and the food search came back empty: don't wander about at 4 hp - wait
   // it out walled into the safehouse, stepping out only for crops as they ripen
   if (bot.health <= 8 && bot.food < inv.REGEN_FOOD && packFood < 6 && cooling('food') && home && dHome < 220 && hut.shellComplete(bot) && !held('recover')) return { name: 'recover', why: `hp ${Math.round(bot.health)}, no food to be had - resting in the safehouse until crops ripen` }
@@ -766,11 +1193,11 @@ function decideInner () {
     if (dugIn) return { name: 'idle', why: `dawn at camp with ${around.length} hostile${around.length > 1 ? 's' : ''} about (${around.slice(0, 3).map(h => h.e.name).join(', ')}) - staying dug in till full light` }
     if (!held('bunker')) return { name: 'bunker', why: `dawn in the open with ${around.length} hostile${around.length > 1 ? 's' : ''} about - digging in till full light` }
   }
-  { const e = expedition(); if (e && world.phase(bot) === 'day' && !tooHurt() && (bot.health >= EXPEDITION_HP || !canHeal()) && !held('expedition')) return { name: 'expedition', why: e.phase === 'back' ? `back from the ${e.raw} expedition (${e.why}) - ${Math.round(dHome)}b to home` : `on an expedition for ${e.raw}${e.to ? ' toward the ' + e.to.biome : ''} - night ${e.nights + 1} of ${MAX_NIGHTS} at most` } }
+  { const e = expedition(); if (e && world.phase(bot) === 'day' && !tooHurt() && (bot.health >= EXPEDITION_HP || !canHeal()) && !held('expedition')) return { name: 'expedition', why: e.phase === 'back' ? `back from the ${e.raw} expedition (${e.why}) - ${Math.round(dHome)}b to home` : `on an expedition for ${e.raw}${e.to ? ' toward the ' + e.to.biome : ''} - night ${e.nights + 1}${e.nights < MAX_NIGHTS ? ` of ${MAX_NIGHTS} at most` : `, past its ${MAX_NIGHTS}`}` } }
   if (dHome > 96 && !expedition() && !mining.inOwnMine(bot) && !tooHurt() && !held('goHome')) return { name: 'goHome', why: `${Math.round(dHome)}b from home` }
 
   // 5b. at home with a haul in the pack: put it in the chest (a player empties their pockets at home)
-  if (dHome < 24 && (mem.get().chests || []).length && depositHaulSize() >= 64 && !held('deposit')) return { name: 'deposit', why: `home with ${depositHaulSize()} items to store` }
+  if (dHome < 24 && (mem.get().chests || []).length && depositHaulSize(stockKeep) >= 64 && !held('deposit')) return { name: 'deposit', why: `home with ${depositHaulSize(stockKeep)} items to store` }
 
   // 5c. plant first (a minute of work, renewable food), then top up the food buffer while it is easy -
   //     starving first and searching second killed the bot twice
@@ -788,6 +1215,11 @@ function decideInner () {
   // (its food first: the expedition goes with FOOD_OUT packed, and nothing else ever packs it - the food rules keep a 12-point
   //  buffer, so "waits on food (10 pts packed, 50 wanted)" put the spruce off every morning and the trip was dropped,
   //  2026-10-04. The food task's target is FOOD_OUT then: one number for the gate and its producer - threshold seams)
+  // (NO NEST LIVES BY HOME AND THE STANDING BUILD'S COPPER WANTS WAX: the nearest one seen, as a plant seen past a day's walk; a nearer one is a day's trip)
+  if (home && dHome < 64 && world.phase(bot) === 'day' && !mem.get().farTrip && !expedition() && !held('farTrip')) {
+    const combs = build.combsShort(bot)
+    if (combs > 0 && !forage.nestByHome(bot)) { const L = forage.nestLead(); if (L) { if (!L.overnight) forage.spotOut('honeycomb', L) /* (an expedition counts itself at its start) */; mem.set('farTrip', { raw: 'honeycomb', land: L, kind: 'land', n: combs, day: day.dayNo(bot) }); log('dir', `${combs} honeycomb short and no bees by home - the nest seen ${Math.round(L.d)}b off is the next far trip`) } }
+  }
   { let ft = mem.get().farTrip
     if (ft && ft.day == null) { ft = Object.assign({}, ft, { day: day.dayNo(bot) }); mem.set('farTrip', ft) } // (one saved before the day was kept; audit)
     if (ft && day.dayNo(bot) > ft.day + 1) { mem.set('farTrip', null); ft = null } // (put off at dusk, run the next day - a day later it is stale)
@@ -796,8 +1228,9 @@ function decideInner () {
     //  is judged at the start by forage's landTrip. Never the day it was booked: refused for the daylight, it would be booked
     //  and refused again every round)
     // (a land past a day's walk there and back - forage.landLead's overnight - is an expedition's: the kit and the camp food)
+    if (ft && ft.raw === 'cactus' && cactusfarm.grows(bot)) { mem.set('farTrip', null); log('dir', 'cactus: it grows by home - its far trip is off'); ft = null } // (booked before the seed was home)
     const land = !!ft && ft.kind === 'land' && !overnightLand(ft)
-    const fit = ft && world.phase(bot) === 'day' && world.ticksUntilNight(bot) > 2400 && !expedition() && (land ? day.dayNo(bot) > ft.day && bot.health >= 16 && !!inv.bestWeapon(bot) && (bot.food >= 14 || packFood >= 6) : expeditionReadyBarFood())
+    const fit = ft && world.phase(bot) === 'day' && world.ticksUntilNight(bot) > (!land && nightPays() ? HALF_DAY : 2400) && !expedition() && (land ? day.dayNo(bot) > ft.day && bot.health >= 16 && !!inv.bestWeapon(bot) && (bot.food >= 14 || packFood >= 6) : expeditionReadyBarFood())
     if (fit && !land && packFood < foodOut(ft) && !held('food') && !held('farTrip')) return { name: 'food', why: `${ft.raw}: the far trip waits on food - packing ${foodOut(ft)} pts (${packFood} now)` }
     if (fit && !held('farTrip')) return { name: 'farTrip', why: `${ft.raw} - ${overnightLand(ft) ? 'the expedition, setting out by day (nights camped)' : 'the far trip, first thing in the day'}` } }
   // 6. food: cook what we carry; harvest a ripe farm
@@ -821,20 +1254,27 @@ function decideInner () {
       if (ripe.list.length >= 3 || ripe.list.some(t => t.quad)) return { name: 'orchardHarvest', why: `${ripe.list.length} grown tree${ripe.list.length > 1 ? 's' : ''} in the orchard of a wood the build is short of (${ripe.kinds.map(n => op.short[n] + ' ' + n).join(', ')})` }
     }
   }
-  // cane to hand and room for it at the water by home: the cane farm (canefarm.js - its trigger and planter one rule)
-  {
-    const cane = inv.count(bot, 'sugar_cane') + base.bankCount('sugar_cane')
-    if (dHome < 64 && world.phase(bot) === 'day' && !held('caneFarm') && canefarm.plantable(bot, cane)) return { name: 'caneFarm', why: `${cane} sugar cane to hand - planting the cane farm at the water by home (${canefarm.info().spots} of ${canefarm.CANE_MAX} stalks)` }
-  }
+  // the cane farm: seeded, watered, planted and cut while the build is short of cane (canefarm.work - the one rule for this and the task)
+  if (dHome < 64 && world.phase(bot) === 'day' && !held('caneFarm')) { const w = canefarm.work(bot, caneArgs()); if (w) return { name: 'caneFarm', why: w.why } }
+  // the cactus grown by home: its plants cut and planted again (cactusfarm.work - the one rule for this and the task)
+  if (dHome < 64 && world.phase(bot) === 'day' && !held('cactusFarm')) { const w = cactusfarm.work(bot, cactusfarm.sums(bot)); if (w) return { name: 'cactusFarm', why: w.why } }
+  // the moss just fetched: its bed first, before the builder has the last of it (forage.bedDue)
+  if (dHome < 64 && world.phase(bot) === 'day' && world.ticksUntilNight(bot) > 1200 && !held('mossBed') && forage.bedDue(bot)) return { name: 'mossBed', why: 'moss at hand - a bed of it by home grows the rest and the azaleas' }
+  // the bee nest by home, while the build is short of comb: each time it is full, with the day left for it (forage.ripeNest)
+  // (its shears' two ingots are the iron trip's when there are none: a way down of its own for two, bare, and up again, and the shield's one next)
+  if (dHome < 64 && world.phase(bot) === 'day' && !held('honey') && !(ironStock() < IRON_COST.shears && ironWanted().includes('shears'))) { const n = honeyReady(); if (n) return { name: 'honey', why: `the bee nest at ${move.fmt(n.position)} is full - ${honeyShort()} honeycomb short` } }
   // the sheep pen: built while the build wants wool, then stocked and bred (pen.work: the one rule for this and the task)
   // (a gap in a stocked pen's fence is the gate's errand - the flock walks out; audit)
   // (ahead of the build only the pen's short jobs at home - a gate, the shearing, the breeding - or anything when the build's
   //  band itself waits on wool; the long ones, a flock led in from 180 blocks out, a new pen's fence wood, go in the build's
   //  gaps (9c): the hub's 23 carpets - decoration, holding nothing up - cost two mornings of sheep trips, 2026-10-03)
   if (dHome < 64 && world.phase(bot) === 'day' && !held('pen')) { const w = pen.work(bot, penArgs()); if (w && (PEN_SHORT.has(w.kind) || (w.kind === 'build' && pen.pen() && (pen.observe(bot) || { n: 0 }).n > 0) || woolHolds())) return { name: 'pen', why: w.why } }
+  // the cattle: the same pen, for leather. Its short jobs at home as the sheep's; of the long ones - the fence, the lead - ONE A
+  // DAY ahead of the build: a herd takes hours to grow, and begun when the build has nothing else left it is all still to wait for
+  if (dHome < 64 && world.phase(bot) === 'day' && !held('cowPen')) { const w = pen.cows.work(bot, cowArgs()); if (w && (PEN_SHORT.has(w.kind) || (w.kind === 'build' && pen.cows.pen() && (pen.cows.observe(bot) || { n: 0 }).n > 0) || (mem.get().cowLongDay !== day.dayNo(bot) && world.ticksUntilNight(bot) > 6000))) return { name: 'cowPen', why: w.why } }
   // (the harvest when the bread runs low, not every morning: the crop keeps on the stalk, and harvesting and
   //  replanting 71 cells took two minutes of every ten-minute day with 31 bread in the pack, 2026-09-26)
-  if (farm.farm() && dHome < 64 && farm.ripeCount(bot) >= 8 && foodStock() < FOOD_WANTED && !held('harvest')) return { name: 'harvest', why: `${farm.ripeCount(bot)} wheat ripe` }
+  if (farm.farm() && dHome < 64 && farm.ripeCount(bot) >= 8 && (foodStock() < FOOD_WANTED || herdWheat(HERD_LOW) > 0) && !held('harvest')) return { name: 'harvest', why: `${farm.ripeCount(bot)} wheat ripe` }
 
   // 7. base infrastructure - SHELTER FIRST: nothing of value (bed, bank) sits in the open, so the
   //    safehouse goes up before the bed and the chest go down inside it
@@ -895,8 +1335,9 @@ function decideInner () {
   //  after a death, the castle 2%, 2026-10-03 - they go in the castle's gaps, below)
   // (not with a fresh grave of ours waiting - covered, it waits for the ground to clear, and a trip away from it outlives the
   //  server's grave: 447 items and the armour the trip went to replace, nearly lost to an iron trip, 2026-10-03)
-  const ironTripOk = () => gearShort > 0 && !graves.bestGrave(bot) && !mem.get().ironTripDry && world.phase(bot) === 'day' && world.ticksUntilNight(bot) > 6000 && !held('ironTrip')
-  if (gearIronShort(true) > 0 && ironTripOk()) { ironTripCore = true; return { name: 'ironTrip', why: `${gearIronShort(true)} iron short for ${wanted.filter(n => (ARMOUR_GEAR.has(n) || n === 'shears') && !LOW_GEAR.has(n)).join(', ')} - mining for it` } }
+  // (and from home: out in the country the way home comes first, held for its half minute or not - goHome's own line)
+  const ironTripOk = () => gearShort > 0 && (dHome <= 96 || mining.inOwnMine(bot)) && !graves.bestGrave(bot) && !mem.get().ironTripDry && world.phase(bot) === 'day' && world.ticksUntilNight(bot) > 6000 && !held('ironTrip')
+  if (gearIronShort(true) > 0 && ironTripOk()) { ironTripCore = true; return { name: 'ironTrip', why: `${gearIronShort(true)} iron short for ${wanted.filter(n => tripGear(n) && !LOW_GEAR.has(n)).join(', ')} - mining for it` } }
 
   // 9. the build
   // (with its own backoff: a castle step failing in 30ms was retried 26 times in a second)
@@ -923,19 +1364,25 @@ function decideInner () {
     const sd = mem.get().siteTidy || { day: null, done: false }
     { const d = day.dayNo(bot); if (sd.day !== d) { sd.day = d; sd.done = false; mem.set('siteTidy', sd) } } // (a new day: day.js)
     // (the site diff is a pass over the box: asked every 5 minutes at most, never every decision - body first)
-    if (!sd.done && Date.now() - siteTidyAsked > 300000) {
-      siteTidyAsked = Date.now()
+    // (nothing to place since yesterday: the morning is for the trip that ends that - the ink's fitted the day at tod 2400 and no more at 4700 - and the idle hours take it, below)
+    // (nor with the last cells left: nothing is built over it any more, the round they take is a minute, and a trip far enough fits the early morning alone - eight looms waited
+    //  behind 225s of it for 19 blocks and no trip fitted that day, 2026-12-24 10:57. The idle hours, below)
+    // (THE ROOM IS WHERE THE CASTLE'S OWN ROUND SAYS NOTHING FITS ANY MORE, not the idle hours: the pens, the castle again and the evening fill those - the rule below was reached twice in
+    //  29 hours and never took a block, and the scaffold would stand till the finish; audit 347)
+    const today = day.dayNo(bot); const gap = noPickDay === today
+    if ((gap || (!sd.done && !buildDry((build.getJob() || {}).name, false))) && (Date.now() - siteTidyAsked > 300000 || (gap && gapTidyDay !== today))) {
+      siteTidyAsked = Date.now(); if (gap) gapTidyDay = today
       // (what the teardown would TAKE, not all that stands: the builder's own from the band up are kept, and counted they
       //  fired the teardown every game day - 4 minutes for ~25 blocks, 2026-09-29)
-      const n = build.siteScaffoldTakeable(bot)
-      if (n >= 20) { sd.done = true; mem.set('siteTidy', sd); return { name: 'siteTidy', why: `${n} scaffold blocks of ours to take down round the site - the day's teardown, before the castle` } }
+      const n = !gap && build.nearlyDone(bot) ? 0 : build.siteScaffoldTakeable(bot)
+      if (n >= 20) { sd.done = true; mem.set('siteTidy', sd); return { name: 'siteTidy', why: `${n} scaffold blocks of ours to take down round the site - ${gap ? 'the castle has nothing that fits today' : `the day's teardown, before the castle`}` } }
     }
   }
   // A FRESH CRATER is put back before the build, while it is a hole in the walks: the operator, 2026-10-04 - holes about the
   // place make the walking harder (a natural pit by the mine cost 40-80s a mine walk all evening). A blast's cells within
   // the half hour; older scars wait for the build's gaps (9c below - a new base once spent its first hour on them)
   if (world.phase(bot) === 'day' && dHome < 96 && !nightSoon() && !held('fillFreshCraters')) { const cr = require('./craters'); const n = cr.open(bot).filter(cr.fresh).length; if (n) return { name: 'fillFreshCraters', why: `${n} cells a blast just took round home and the site - put back before the build` } }
-  if (mem.get().build && build.getJob() && build.needsWork(bot) && !nightSoon() && !homeByDark() && !held('castle')) {
+  if (mem.get().build && build.getJob() && build.needsWork(bot) && !nightSoon() && !homeByDark() && !held('castle') && !stoodStill()) {
     return { name: 'castle', why: 'working on ' + mem.get().build.name }
   }
   // 9b. the rest of the iron gear - legs and feet - in the castle's gaps (held, waiting, between rounds)
@@ -944,10 +1391,11 @@ function decideInner () {
   //  the build's gaps: ahead of it, a new base by the world spawn spent its first hour on lighting, craters and the yard
   //  with the hub not begun (2026-10-03); the operator: cleaning up after the build is fine. (A shaft someone can fall
   //  into is still capped first, above.)
-  if (world.phase(bot) === 'day' && dHome < 96 && !nightSoon() && !held('fillCraters')) { const n = require('./craters').open(bot).length; if (n) return { name: 'fillCraters', why: `${n} cells a blast took round home and the site - putting the ground back` } }
+  if (world.phase(bot) === 'day' && dHome < 96 && !nightSoon() && !held('fillCraters')) { const n = require('./craters').open(bot).length; if (n) return { name: 'fillCraters', why: `${n} cells a blast or a walk took round home and the site - putting the ground back` } }
   if (dHome < 64 && world.phase(bot) === 'day' && !nightSoon() && hut.complete(bot) && !held('levelYard')) { const n = hut.yardWork(bot).length; if (n) return { name: 'levelYard', why: `the yard has ${n} holes or stray blocks` } }
   // (the pen's long jobs: see the pen rule above)
   if (dHome < 64 && world.phase(bot) === 'day' && !nightSoon() && !held('pen')) { const w = pen.work(bot, penArgs()); if (w) return { name: 'pen', why: w.why + ' (the build has nothing ready)' } }
+  if (dHome < 64 && world.phase(bot) === 'day' && !nightSoon() && !held('cowPen')) { const w = pen.cows.work(bot, cowArgs()); if (w) return { name: 'cowPen', why: w.why + ' (the build has nothing ready)' } }
   // 10. our own pillars and stepping stones left standing round home (a batch: one walk takes down many - LITTER_BATCH) -
   //  in the castle's gaps only (held, waiting, the day's end): tidying ahead of it took 40 minutes of a morning, the
   //  castle idle (single goal: the build; audit 2026-09-28)
@@ -963,7 +1411,12 @@ function decideInner () {
     idleTidyAsked = Date.now()
     const n = build.siteScaffoldTakeable(bot)
     if (n >= 1) return { name: 'siteTidy', why: `nothing else to do - ${n} scaffold blocks of ours to take down round the site` }
+    // (and what stands round home, to the last one: under a batch it was left, and the bot stood idle beside it, 2026-12-25)
+    const l = dHome < 64 && !held('tidy') ? litter.pending(bot, mem.get().home, 96).length : 0
+    if (l >= 1) return { name: 'tidy', why: `nothing else to do - ${l} blocks of ours left standing round home` }
+    if (dHome < 64) litter.lastLook(bot)
   }
+  if (standing && stoodStill()) return { name: 'idle', why: `${standing.cells.length} block${standing.cells.length > 1 ? 's' : ''} of the build left that i cannot set now - tried again as each one's rest ends` } // (what the panel shows of it: "nothing to do" over an unfinished build told nobody. No minutes in it: a new reason is a new log line; audit)
   return { name: 'idle', why: 'nothing to do' }
 }
 
@@ -1005,26 +1458,10 @@ const TASKS = {
   },
   async sleepHere () {
     const before = mem.get().bed
-    if (!await shelter.placeBed(bot, world.feetPos(bot))) return false
-    const placed = mem.get().bed
-    const ok = await shelter.sleepInBed(bot, { shouldStop: () => taskCancelled() })
-    // morning: take the bed along unless this spot is home
-    const home = mem.get().home
-    if (placed && (!home || world.dist2(placed, home) > 12 || hut.collidesWithBuild(bot))) {
-      await act.dig(bot, placed, { force: true, allowZones: ['base', 'build'] })
-      await act.collectDrops(bot, { radius: 5, maxMs: 5000 })
-      // the bed's drop, walked to until it is in the pack: one dug in the mine at y16 was left lying there and the next
-      // day went to a 20-minute sheep hunt for a new one (2026-09-24)
-      for (let i = 0; i < 3 && !shelter.hasBedItem(bot); i++) {
-        const drop = Object.values(bot.entities).find(e => { if (!e || e.name !== 'item' || !e.position || world.dist3(e.position, placed) > 8) return false; try { const it = e.getDroppedItem(); return it && /_bed$/.test(it.name) } catch { return false } })
-        if (!drop) break
-        await move.goTo(bot, new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.5), { timeoutMs: 15000, label: 'to my bed' })
-        await act.collectDrops(bot, { radius: 4, maxMs: 4000 })
-      }
-      if (!shelter.hasBedItem(bot)) log('dir', `took the bed down at ${move.fmt(placed)} but it is not in the pack`)
-      mem.set('bed', before && world.at(bot, before.x, before.y, before.z) && /_bed$/.test(world.at(bot, before.x, before.y, before.z).name) ? before : null)
-    }
-    return ok
+    // (the bed at home, kept by while this one stands: a reconnect in the night left the camp's as "my bed" for good - start's own)
+    if (before) mem.set('bedHome', before)
+    // (however it ends - a throw too: the bed at home is mine again; audit)
+    try { return await campNight(before) } finally { if (mem.get().bedHome) { mem.set('bed', mem.get().bedHome); mem.set('bedHome', null) } }
   },
   async eveningPrep () {
     mem.set('eveningPrepDay', day.dayNo(bot)) // (once a day, done or cut short)
@@ -1048,6 +1485,31 @@ const TASKS = {
     }
     // (sealed in only by night: by day a full pack goes home and the trip comes back down - sealed, it waited out the day; audit)
     const mctx = { get seal () { return !world.isDay(bot) }, shouldStop: stop } // (starving with nothing to eat: out of the mine, not mining on into the night unable to heal)
+    // (the day's trips' own emptying: down with 28 kinds of the window's blocks the night's cobble found the pack full in the first second, and the bot
+    //  stood in the tunnel till morning, 2026-12-23 19:04. Never up out of the mine for it, nor across the dark)
+    // (from the castle the way round by home only while the dusk still holds it and the walk on to the mine: 45s of it; audit)
+    if (!underground() && (base.distHome(bot) < 24 || nightDetour())) await emptyPackFor('cobblestone', 256, stop)
+    // (no room at all and none to be had: the mine would wait the night out in the tunnel - the bed is as near; audit)
+    if (!underground() && inv.freeSlots(bot) <= 2) { log('dir', 'the pack is full - no night in the mine with it'); return false }
+    if (webNight()) {
+      const s0 = inv.count(bot, 'string'); const short = orchardPlan().string
+      // (a cave spider's bite is poison, up to 12 hp of it on hard: at 10 one bite leaves nothing for the walk back; audit)
+      await mining.mineFor(bot, 'string', s0 + short, { shouldStop: () => stop() || bot.health <= 14, backStop: () => taskCancelled() }).catch(e => { log('dir', 'the night for the webs threw: ' + e.message); return false })
+      const got = inv.count(bot, 'string') - s0
+      log('dir', `the night's string: +${got} of ${short} short (hp ${Math.round(bot.health)})`)
+      if (stop() || !got) return got > 0
+      await mining.lookForWebs(bot)
+    }
+    let deep = 0
+    const dn = deepNight()
+    if (dn) {
+      const s0 = inv.count(bot, dn.raw); const low = () => bot.health <= Math.max(14, reflex.hurtLine()); const t0 = Date.now(); const at0 = mineAt()
+      await mining.mineFor(bot, dn.raw, s0 + dn.n, { get seal () { return mctx.seal }, kit: dn.n, shouldStop: () => stop() || low(), backStop: () => taskCancelled() }).catch(e => { log('dir', `the night for the ${dn.raw} threw: ` + e.message); return false })
+      deep = inv.count(bot, dn.raw) - s0
+      log('dir', `the night's ${dn.raw}: +${deep} of ${dn.n} short, ${dn.cells} cells wait on it (hp ${Math.round(bot.health)})`)
+      if (!stop() || deep > 0) noteDeepNight(dn, deep, (Date.now() - t0) / 1000, at0, low())
+      if (stop() || low() || !(stoneShort() || ironNight())) return deep > 0
+    }
     const st = build.cachedStatus(bot)
     const fuelShort = st && (mats.planFor(bot, st.need).raw.fuel || 0) > 0 && inv.count(bot, 'coal') + inv.count(bot, 'charcoal') + base.bankCount('coal') + base.bankCount('charcoal') < 32
     if (fuelShort) {
@@ -1055,6 +1517,27 @@ const TASKS = {
       await mining.mineFor(bot, 'coal', c0 + 32, mctx).catch(() => false)
       log('dir', `the night's coal: +${inv.count(bot, 'coal') - c0}`)
       if (stop()) return inv.count(bot, 'coal') > c0
+    }
+    // (the iron before the stone: its tunnel brings the cobblestone up with it)
+    let iron = 0
+    if (ironNight()) {
+      const i0 = inv.count(bot, 'raw_iron'); const gear = gearNight(); const short = gear ? gearIronShort(true) : orchardPlan().iron; const low = () => bot.health <= (gear ? Math.max(14, reflex.hurtLine()) : reflex.hurtLine())
+      const t0 = Date.now(); const at0 = mineAt()
+      // (hurt ends it, as it ends the day's iron trip - dayStop: the known ore lies in open caves - and it is walked back, not left there; audit)
+      const cs0 = build.cachedStatus(bot); const pace = cs0 ? lastPace(cs0.name) : null; const pc = pace ? ironPerCell() : null
+      const marks = [{ t: t0, got: 0 }]; let ended = null
+      const enough = () => {
+        const got = inv.count(bot, 'raw_iron') - i0; const now = Date.now(); const last = marks[marks.length - 1]
+        if (got > last.got) marks.push({ t: now, got }); else if (got < last.got) return !!ended
+        if (!ended && !ironLotPays(marks, got, now, pc, pace, bot.health)) { ended = got; log('dir', `the night's iron: ${got} is enough for a night (hp ${Math.round(bot.health)}, ${pace ? 'a block of the build takes ' + pace.toFixed(0) + 's' : 'no pace of the build known'})`) }
+        return ended != null
+      }
+      const ictx = { get seal () { return mctx.seal }, kit: gear ? short : IRON_NIGHT, shouldStop: () => stop() || low() || enough(), backStop: () => taskCancelled() }
+      await mining.mineFor(bot, 'raw_iron', i0 + (pc || gear ? short : Math.min(IRON_NIGHT, short)), ictx).catch(e => { log('dir', 'the night for the iron threw: ' + e.message); return false })
+      iron = inv.count(bot, 'raw_iron') - i0
+      log('dir', `the night's iron${gear ? ' for the gear' : ''}: +${iron} of ${short} short (hp ${Math.round(bot.health)})`)
+      if (!gear) try { noteIronNight(iron, (Date.now() - t0) / 1000, at0) } catch (e) { log('dir', 'the cost of the iron night was not worked out: ' + e.message) }
+      if (stop() || low() || !stoneShort()) return iron > 0 || deep > 0
     }
     const want = 'cobblestone'
     const target = inv.count(bot, want) + 256
@@ -1068,7 +1551,7 @@ const TASKS = {
   async mineHold () {
     log('dir', `holding in the mine at ${move.fmt(world.feetPos(bot))} (hp ${Math.round(bot.health)}, hunger ${bot.food})`)
     // (and while a shooter in the tunnel sees us: the walk out past one is the stairway death itself - the reflexes own it; audit)
-    const shooterSees = () => reflex.hostiles(16).some(h => reflex.RANGED.has(h.e.name) && reflex.canSee(h.e))
+    const shooterSees = () => reflex.hostiles(16).some(h => reflex.shoots(h.e) && reflex.canSee(h.e))
     for (;;) {
       if (taskCancelled()) return true
       await reflex.waitClear()
@@ -1092,20 +1575,22 @@ const TASKS = {
     const onHomeGround = h => Math.abs(h.e.position.y - home.y) < 8 && onSurface(h.e)
     // (what sends it in: a hostile close to the body (the hideout's 20), a creeper within 32, a shooter that sees it within 28 -
     //  one 12s follow walks into its range; checked every tick of the chase too, not between passes; audit)
-    const threat = h => h.e.name !== 'bat' && !SPIDER_RE.test(h.e.name) && onHomeGround(h) && (h.d < 20 || (h.e.name === 'creeper' && h.d < 32) || (reflex.RANGED.has(h.e.name) && h.d < 28 && reflex.canSee(h.e)))
-    const danger = () => reflex.hostiles(32).some(threat)
+    const threat = h => h.e.name !== 'bat' && !SPIDER_RE.test(h.e.name) && onHomeGround(h) && (h.d < 20 || (h.e.name === 'creeper' && h.d < 32) || (reflex.shoots(h.e) && h.d < 28 && reflex.canSee(h.e)))
+    // (NOT FROM WHAT THE BLADE BEATS: one zombie within 20 sent it in, and with the difficulty not told "for good" - no night by the door would have outlasted its first
+    //  mob. The hideout's own sum, the spiders close by in it; a creeper always sends it in - it is the build that pays; audit 314)
+    const danger = () => { const all = reflex.hostiles(32); const f = all.filter(threat); return f.length > 0 && !reflex.beatable(f.concat(all.filter(h => h.d < 16 && SPIDER_RE.test(h.e.name))), true) }
     // (and never a chase onto the build: a creeper drawn to the body blows where the body is - the box and 8 round it; audit)
     const bx = (build.getJob() || {}).box
     const nearBuild = p => !!bx && p.x >= bx.x1 - 8 && p.x <= bx.x2 + 8 && p.z >= bx.z1 - 8 && p.z <= bx.z2 + 8
     // (from out at dusk - the bed's reach: home to the door first, one walk)
     if (world.dist2(bot.entity.position, stand) > 8) { const r = await move.travel(bot, stand, { range: 1, shouldStop: () => taskCancelled(), label: 'to the door' }).catch(() => null); if (!r || !r.ok) return false }
-    log('dir', `a spider night: ${(build.cachedStatus(bot).need || {}).string} string short - by the door for spiders (hp ${Math.round(bot.health)}, armour ${inv.armorPoints(bot)})`)
+    log('dir', `a spider night: ${stringNeeded()} string short - by the door for spiders (hp ${Math.round(bot.health)}, armour ${inv.armorPoints(bot)})`)
     while (!taskCancelled() && world.phase(bot) !== 'day' && Date.now() - t0 < 3 * 60000) {
       await reflex.waitClear()
       // (out of it: hurt past a few points, or anything but a spider close - the hideout's then)
       if (bot.health < 16 || !stringShort()) break
       const hs = reflex.hostiles(SPIDER_REACH + 8).filter(h => h.e.name !== 'bat' && onHomeGround(h))
-      const other = hs.find(threat)
+      const other = danger() ? hs.find(threat) : null
       // (a threat about: in and WAIT IT OUT, then out again - ended there, the next decision was the bed 4b off and the night
       //  was slept away after one spider, 2026-10-04. Still there after 90s: the hideout's, as before)
       if (other) {
@@ -1115,7 +1600,7 @@ const TASKS = {
         log('dir', `spider night: a ${other.e.name} about - waiting it out inside`)
         if (!await hut.enterHut(bot, { shouldStop: () => taskCancelled() })) break
         const tw = Date.now()
-        const still = () => reflex.hostiles(32).some(threat)
+        const still = danger
         while (!taskCancelled() && world.phase(bot) !== 'day' && Date.now() - tw < 90000 && still()) await move.sleep(2000)
         if (still() || taskCancelled() || world.phase(bot) === 'day') { log('dir', 'spider night: it is still about - in for good'); break }
         log('dir', `spider night: clear after ${Math.round((Date.now() - tw) / 1000)}s - back out`)
@@ -1129,10 +1614,12 @@ const TASKS = {
       await act.collectDrops(bot, { radius: 8, maxMs: 4000, only: e => { try { return e.getDroppedItem().name === 'string' } catch { return false } } })
     }
     log('dir', `spider night over: ${kills} spider${kills === 1 ? '' : 's'} killed, +${inv.count(bot, 'string') - s0} string (hp ${Math.round(bot.health)})`)
-    return inv.count(bot, 'string') > s0 || kills > 0 || Date.now() - t0 >= 3 * 60000
+    // (three minutes that brought nothing are no night's work: the bed has the rest - taken for a success it was chosen again till morning, eight minutes the bed skips; audit 314)
+    return inv.count(bot, 'string') > s0 || kills > 0
   },
   async hideout () {
     const t0 = Date.now()
+    const from = bot.entity.position.clone() // (where the call came: the wait watches that place too - stillThere)
     if (!await hut.enterHut(bot, { shouldStop: () => taskCancelled() })) return false
     await hut.sealDoor(bot).catch(() => false)
     await deepInHut()
@@ -1150,7 +1637,7 @@ const TASKS = {
       // door was opened for 'dim' at night with mobs round it, and the log said "going out to shoot" (audit #21)
       if (bowArmed()) { // (out to shoot only with arrows for the fight - bowArmed)
         const dim = world.dim(bot)
-        const shooters = reflex.hostiles(20).filter(h => reflex.RANGED.has(h.e.name) && levelWithUs(h) && onSurface(h.e))
+        const shooters = reflex.hostiles(20).filter(h => reflex.shoots(h.e) && levelWithUs(h) && onSurface(h.e))
         if (!dim && shooters.length && bot.health > reflex.hurtLine()) { log('dir', `took the bow and ${inv.count(bot, 'arrow')} arrows - going out to shoot ${shooters.length} shooter(s)`); await hut.unsealDoor(bot).catch(() => false); return true }
         log('dir', `took the bow and ${inv.count(bot, 'arrow')} arrows - staying in (${dim ? 'dim' : !shooters.length ? 'no shooter on the surface' : 'hp ' + Math.round(bot.health)})`)
       }
@@ -1169,10 +1656,17 @@ const TASKS = {
     }
     log('dir', `waiting inside while mobs are about (hp ${Math.round(bot.health)})`)
     while (!taskCancelled() && Date.now() - t0 < 4 * 60000) {
-      const left = reflex.hostiles(20).filter(h => h.e.name !== 'bat' && levelWithUs(h) && onSurface(h.e) && !pitted(h.e)) // (decide's own list: `around`)
+      // (AND THE PLACE THE CALL CAME FROM: sent in by a zombie at the castle, 40b off, the wait read only what stood within 20 of the
+      //  hut, came out after 0.2s and met the same mob - in and out four times in 83s at dawn, 2026-12-23 03:14. By decide's own
+      //  measures from there: 20 off, level with it)
+      const stillThere = h => { const q = h.e.position; return q.distanceTo(from) <= 20 && Math.abs(q.y - from.y) < (reflex.shoots(h.e) ? 12 : 6) }
+      const left = reflex.hostiles(reflex.HIDEOUT_REACH + 20).filter(h => h.e.name !== 'bat' && ((h.d <= 20 && levelWithUs(h)) || stillThere(h)) && onSurface(h.e) && !pitted(h.e)) // (decide's own list: `around`)
       const dim = world.dim(bot)
-      const outgunned = reflex.outgunned(left) && !bowArmed() // (decide's own rule)
-      if (!left.length || (!dim && !outgunned && bot.health > reflex.hurtLine())) break // (the hurt line, as entry and heal use: R11)
+      // (decide's own rule - and its distances, for the ones at that place: outgunned counts a shooter within 24 of the body, and from the
+      //  hut one at the castle is 40 off. By day that let the bot straight back out to them; audit)
+      const met = left.map(h => (stillThere(h) ? Object.assign({}, h, { d: Math.min(h.d, h.e.position.distanceTo(from)) }) : h))
+      const outgunned = reflex.outgunned(met) && !bowArmed()
+      if (!left.length || (((!dim && !outgunned) || reflex.beatable(met, dim, 2)) && bot.health > reflex.hurtLine())) break // (the hurt line, as entry and heal use: R11)
       // a bed right here: sleeping skips the rest of the night (the server refuses while monsters are
       // close - keep trying, walled in they drift off)
       const bedB = shelter.bedBlock(bot)
@@ -1184,18 +1678,22 @@ const TASKS = {
     }
     return true
   },
-  async loot () { return (await act.collectDrops(bot, { radius: 10, maxMs: 15000, only: wantedDropOf })) > 0 },
+  async loot () { return (await act.collectDrops(bot, { radius: 10, maxMs: LOOT_MS, only: wantedDropOf })) > 0 },
   async heal () {
     const home = mem.get().home
+    const pinned = pinnedBelow() // (rested where it stands: pinnedBelow)
+    if (pinned) pinnedSay('healing')
     // at the hurt line (or out of daylight) with home near and the safehouse up: rest walled in; a scratch by day at
     // home rests where it stands, the reflexes on guard (no door and seal for a point of hp)
-    if ((tooHurt() || world.phase(bot) !== 'day') && home && hut.shellComplete(bot) && world.dist2(bot.entity.position, home) < 96) {
+    if (!pinned && (tooHurt() || world.phase(bot) !== 'day') && home && hut.shellComplete(bot) && world.dist2(bot.entity.position, home) < 96) {
       if (!await hut.enterHut(bot, { shouldStop: () => taskCancelled() })) return false
       await hut.sealDoor(bot).catch(() => false)
     }
     const hp0 = bot.health; const t0 = Date.now()
     let best = bot.health; let bestAt = Date.now()
-    while (!taskCancelled() && bot.health < 20 && canHeal() && !reflex.hostiles(8).some(h => h.e.name !== 'bat')) {
+    // (pinned below: the rest goes on with it about - the reflexes fight what comes in reach - till nothing is within 16; then
+    //  the chooser looks again, the walk home a safe one)
+    while (!taskCancelled() && bot.health < 20 && canHeal() && (pinned ? reflex.hostiles(16).some(h => h.e.name !== 'bat') : !reflex.hostiles(8).some(h => h.e.name !== 'bat'))) {
       if (bot.health > best) { best = bot.health; bestAt = Date.now() }
       // regeneration gives a point every 4s on a full bar: five of those without one is not healing (poison, a food
       // bar that will not stay up) - hand back and let the chooser look again
@@ -1207,6 +1705,13 @@ const TASKS = {
   },
   async recover () {
     const t0 = Date.now()
+    // (pinned below - pinnedBelow: no food to heal on, but not the walk out past it either; waited out where it stands, the
+    //  reflexes on guard, then the safehouse as ever; audit F95-1)
+    if (pinnedBelow()) {
+      pinnedSay('waiting')
+      while (!taskCancelled() && Date.now() - t0 < 10 * 60000 && pinnedBelow()) await move.sleep(1000)
+      if (taskCancelled() || pinnedBelow()) return false
+    }
     if (!await hut.enterHut(bot, { shouldStop: () => taskCancelled() })) return false
     await hut.sealDoor(bot).catch(() => false)
     log('dir', `resting in the safehouse (hp ${Math.round(bot.health)}, food ${bot.food})`)
@@ -1225,6 +1730,10 @@ const TASKS = {
   async grave () {
     const g = graves.bestGrave(bot)
     const near = g && world.dist3(g, bot.entity.position) < 10
+    if (g && !near && base.distHome(bot) <= base.WITHDRAW_WALK) {
+      const kit = graveKit({ sword: inv.toolTier(bot, 'sword'), pickaxe: inv.toolTier(bot, 'pickaxe'), shield: inv.hasShield(bot), blocks: inv.items(bot).filter(i => /^(cobblestone|cobbled_deepslate|dirt)$/.test(i.name)).reduce((a, i) => a + i.count, 0), meals: inv.foodItems(bot).reduce((a, i) => a + i.count, 0) }, base.bankCounts())
+      if (kit.length) { const got = await base.withdrawMany(bot, kit).catch(() => null); log('dir', `for the walk to the grave: ${kit.map(([n, k]) => `${(got && got[n]) || 0}/${k} ${n}`).join(', ')} out of the chests`); if (dayStop() || taskCancelled()) return false; await inv.equipShield(bot) }
+    }
     // (asked again all the way there: from 80 blocks the shooters round the grave were out of tracking range - the check
     //  passed blind and the walk went back into the patrol, 2026-10-02; audit)
     const ok = await graves.recover(bot, g, { shouldStop: near ? () => taskCancelled() : () => dayStop() || (!!g && coveredGrave(g)) })
@@ -1234,7 +1743,8 @@ const TASKS = {
     return ok
   },
   async food () {
-    return food.stockFood(bot, { targetPoints: mem.get().farTrip && (mem.get().farTrip.kind !== 'land' || overnightLand(mem.get().farTrip)) ? foodOut(mem.get().farTrip) : 48, ctx: { shouldStop: dayStop } }) // (the far trip's own line: decide's farTrip rule - foodOut, one number for both)
+    // (HURT AND EMPTY, the meal is the cure: dayStop's own hurt line - 9 with no armour on - and the walk home's daylight ended the hunt before its first look, sheep and cows 15 to 29 off, 2026-12-24 07:55)
+    return food.stockFood(bot, { targetPoints: mem.get().farTrip && (mem.get().farTrip.kind !== 'land' || overnightLand(mem.get().farTrip)) ? foodOut(mem.get().farTrip) : 48, ctx: { shouldStop: hungerCall() ? () => taskCancelled() || nightSoon() : dayStop } }) // (the far trip's own line: decide's farTrip rule - foodOut, one number for both)
   },
   async cook () { await food.cookAll(bot, { shouldStop: dayStop }); return inv.rawFoodCount(bot) < 3 },
   async farm () { const ok = await farm.establish(bot, { shouldStop: dayStop }); baseZone(); return ok },
@@ -1312,7 +1822,10 @@ const TASKS = {
     for (const t of SPARE_KIT) {
       if (base.bankCount(t) >= 1) continue
       if (inv.count(bot, 'cobblestone') < 3) await base.withdraw(bot, 'cobblestone', 8)
-      if (!await craft.ensure(bot, t, inv.count(bot, t) + 1, { noWithdraw: true, shouldStop: dayStop })) return false
+      // (its sticks and planks OUT OF THE CHESTS like any craft's at home: barred from them - noWithdraw - two sticks were looked
+      //  for as a tree, 250 blocks round home bare of armour with a thousand planks and logs banked, into a patrol, 2026-12-23
+      //  01:36. The tool itself cannot be taken back out by it: none is banked, the line above)
+      if (!await craft.ensure(bot, t, inv.count(bot, t) + 1, { shouldStop: dayStop })) return false
       if (!await base.depositItem(bot, t, 1)) return false
     }
     return true
@@ -1343,13 +1856,18 @@ const TASKS = {
   // (BUT A GO THE HIDEOUT CUT is no go: cleared at the start, a skeleton about home 9s into the dawn walk ended the trip and
   //  the booking with it - the castle's allium day lost, 2026-11-15 11:57. Kept when the task itself was cancelled, it is
   //  picked again once the call is over, and landTrip judges the daylight left then)
-  async farTrip () { const ft = mem.get().farTrip; if (!ft) return false; if (ft.kind === 'land' && !overnightLand(ft)) { const ok = await gatherFor(ft.raw, Math.max(1, ft.n || 1)); if (ok || !taskCancelled()) mem.set('farTrip', null); else log('dir', `${ft.raw}: the far trip cut short - kept for when the call is over`); return ok } const ok = await startExpedition(ft.raw, ft.land, ft.n); if (ok) mem.set('farTrip', null); return ok },
+  async farTrip () { const ft = mem.get().farTrip; if (!ft) return false; if (ft.kind === 'land' && !overnightLand(ft)) { const ok = await gatherFor(ft.raw, Math.max(1, ft.n || 1)); if (ok || !taskCancelled()) mem.set('farTrip', null); if (ok) await tripHome(); if (!ok && taskCancelled()) log('dir', `${ft.raw}: the far trip cut short - kept for when the call is over`); return ok } const ok = await startExpedition(ft.raw, ft.land, ft.n); if (ok) mem.set('farTrip', null); return ok },
   async siteTidy () { return (await build.siteScaffoldTeardown(bot, { shouldStop: dayStop })) > 0 },
   async tidy () { return (await litter.tidy(bot, { from: mem.get().home, radius: 96, shouldStop: dayStop })) > 0 },
   async levelYard () { return (await hut.levelYard(bot, { shouldStop: dayStop })) > 0 },
   async fixWater () { return farm.fixWater(bot, { shouldStop: dayStop }) },
-  async harvest () { return farm.harvest(bot, { shouldStop: dayStop }) },
-  async pen () { const w = pen.work(bot, penArgs()); return w ? pen.run(bot, w.kind, { shouldStop: dayStop }) : true },
+  async harvest () { return farm.harvest(bot, { shouldStop: dayStop, keepWheat: herdWheat(HERD_FULL) }) },
+  async pen () { const w = pen.work(bot, penArgs()); return w ? pen.run(bot, w.kind, { shouldStop: penStop(w.kind) }) : true },
+  async cowPen () {
+    const w = pen.cows.work(bot, cowArgs()); if (!w) return true
+    if (!PEN_SHORT.has(w.kind)) mem.set('cowLongDay', day.dayNo(bot))
+    return pen.cows.run(bot, w.kind, { shouldStop: penStop(w.kind) })
+  },
   async orchardHarvest () {
     const op = orchardPlan() || {}; const short = op.short || {}
     const got = await orchard.harvest(bot, { demand: demandTrees, shouldStop: dayStop, skip: n => !((short[n] || 0) > 0) })
@@ -1357,10 +1875,68 @@ const TASKS = {
     if (got > 0) await base.depositHaul(bot, { shouldStop: dayStop }).catch(() => false)
     return got > 0
   },
+  // (the moss first: 40 cells stand open for it, two or three meals give it all, and what sprouts meanwhile is taken too - the azaleas' sixteen meals are minutes of
+  //  building light; audit)
+  async mossBed () {
+    const raws = mats.planFor(bot, (build.cachedStatus(bot) || {}).need || {}).raw || {}; let got = 0
+    for (const r of ['moss_block', 'flowering_azalea', 'azalea']) if (raws[r] > 0 && !dayStop() && forage.gardenOpen(bot, r)) got += await forage.growFlowers(bot, r, Math.min(raws[r], 64), { shouldStop: dayStop })
+    if (got > 0) await base.depositHaul(bot, { shouldStop: dayStop }).catch(() => false)
+    return got > 0
+  },
+  async honey () { return honeyReady() ? forage.harvestHoney(bot, { shouldStop: penStop('cull') }) : true },
   async caneFarm () {
-    const want = canefarm.PER_RUN - inv.count(bot, 'sugar_cane')
-    if (want > 0 && base.bankCount('sugar_cane') > 0) await base.withdraw(bot, 'sugar_cane', Math.min(want, base.bankCount('sugar_cane'))).catch(() => 0)
-    return (await canefarm.plant(bot, { shouldStop: dayStop })) > 0
+    let w = canefarm.work(bot, caneArgs()); if (!w) return false
+    const had = inv.count(bot, 'sugar_cane')
+    // (ALL THERE IS ROOM FOR IN ONE WALK: taken out of the chests eight at a time and planted once, a bed for 20 was three walks home and
+    //  back, over a minute each, with the cane in the chest all along, 2026-12-23 05:46. plant() puts in PER_RUN a call)
+    const takeSeed = async () => { const n = Math.min(Math.max(canefarm.PER_RUN, canefarm.seedKeep(bot, caneArgs().short)) - inv.count(bot, 'sugar_cane'), base.bankCount('sugar_cane')); if (n > 0) await base.withdraw(bot, 'sugar_cane', n).catch(() => 0) }
+    // (the plant task's first go is never asked of seedKeep: a stalk lost once the build's want is under what stands there is work()'s to put back
+    //  and no seed by the count - refused, the task failed on every ask; audit)
+    const plantAll = async (first = false) => { let n = 0; for (let k = 0; k < 8 && !dayStop() && inv.has(bot, 'sugar_cane') && ((first && !k) || canefarm.seedKeep(bot, caneArgs().short) > 0); k++) { const p = await canefarm.plant(bot, { shouldStop: dayStop, short: caneArgs().short }); if (!(p > 0)) break; n += p } return n }
+    // (and the cane along to a bed that is to be watered: planted while I stand there)
+    const bedAndPlant = async () => { await takeSeed(); if (dayStop() || !await canefarm.workBed(bot, { shouldStop: dayStop })) return false; await plantAll(); return true }
+    if (w.kind === 'seed') { canefarm.seedTried(bot); await gatherFor('sugar_cane', w.n); const got = inv.count(bot, 'sugar_cane') > had; if (got) await base.goHome(bot, { shouldStop: dayStop }).catch(() => null); return got } // (home with it: the planting is the next job, from there)
+    if (w.kind === 'cut') {
+      const got = await canefarm.cut(bot, w.n, { shouldStop: dayStop })
+      if (got > 0) {
+        log('dir', `cut ${got} sugar cane at home`)
+        // (into the ground again while we stand there: banked first, each cut was a walk home and one back with the same cane)
+        // (by the cane in the pack, not by work(): one grown block left on a stalk and its word is 'cut' again; and all of it, a few at a
+        //  time - plant() puts in PER_RUN. Home only with some left over; audit)
+        await plantAll()
+        if (inv.has(bot, 'sugar_cane')) await base.depositHaul(bot, { shouldStop: dayStop }).catch(() => false)
+      }
+      return got > 0
+    }
+    if (w.kind === 'bed') return bedAndPlant()
+    await takeSeed()
+    if (await plantAll(true) > 0) return true
+    // (THE LOOK FOUND NONE: an answer, not a failure - counted as one, the task cooled with the cane in hand and the watered
+    //  bed, its next step, waited out the cooling on every start and every morning, 2026-12-23)
+    if (dayStop()) return false
+    w = canefarm.work(bot, caneArgs())
+    return !!w && w.kind === 'bed' && bedAndPlant()
+  },
+  async cactusFarm () {
+    const w = cactusfarm.work(bot, cactusfarm.sums(bot)); if (!w) return false
+    const plantAll = async () => {
+      const s = cactusfarm.sums(bot); const seed = cactusfarm.seedKeep(bot, s); if (seed <= 0) return 0
+      if (inv.count(bot, 'cactus') < seed && base.bankCount('cactus') > 0) await base.withdraw(bot, 'cactus', seed - inv.count(bot, 'cactus')).catch(() => 0)
+      const lack = seed - inv.count(bot, 'sand') - inv.count(bot, 'red_sand')
+      for (const n of ['sand', 'red_sand']) if (lack > 0 && base.bankCount(n) > 0) await base.withdraw(bot, n, Math.min(lack, base.bankCount(n))).catch(() => 0)
+      return dayStop() ? 0 : cactusfarm.plant(bot, { need: s.need, shouldStop: dayStop })
+    }
+    if (w.kind === 'sand') return gatherFor('sand', w.n)
+    if (w.kind === 'clear') return (await cactusfarm.clear(bot, { shouldStop: dayStop })) > 0
+    if (w.kind === 'cut') {
+      const n = await cactusfarm.cut(bot, { all: !!w.all, shouldStop: dayStop }); if (!n) return false
+      if (!w.all && !dayStop() && inv.has(bot, 'cactus')) await plantAll()
+      if (inv.has(bot, 'cactus') && !dayStop()) await base.depositHaul(bot, { shouldStop: dayStop }).catch(() => false)
+      return true
+    }
+    if (await plantAll() > 0) return true
+    // (the look found no room: an answer, not a failure - as the cane's)
+    const after = cactusfarm.work(bot, cactusfarm.sums(bot)); return !dayStop() && !(after && after.kind === 'plant')
   },
   async plant () {
     for (const [n, c] of Object.entries(base.bankCounts())) if (orchard.ANY_SAP_RE.test(n) && c > 0) await base.withdraw(bot, n, c).catch(() => 0)
@@ -1371,7 +1947,27 @@ const TASKS = {
     //  result" for a stone axe twice in a row with the deposit due the decision after, 2026-10-03; makeRoom tosses junk and,
     //  at home, banks the haul)
     if (inv.freeSlots(bot) < 2) await base.makeRoom(bot, 3).catch(() => false)
-    for (const t of missingKit()) {
+    // THE WHOLE KIT'S STONE AND STICKS IN ONE GO: tool by tool it was three cobblestone, 35 blocks back to the table, one tool, and out
+    // again for the next three - two and a half minutes of a day the walk home needed, 2026-12-23 16:47. Short of it all the same: the
+    // loop below makes what it can, as before
+    const want = missingKit()
+    // (not one the chest here holds: that one is taken, not made. No pickaxe at all: the cobblestone takes a wooden one first, two sticks more.
+    //  And a pool that came back short is not walked for again tool by tool: what the pack covers is made, the rest waits for the next try; audit)
+    const banked = t => base.distHome(bot) <= 64 && base.bankCount(t) > 0
+    const stone = want.filter(t => STONE_TOOL[t] && !banked(t))
+    const sum = i => stone.reduce((k, t) => k + STONE_TOOL[t][i], 0)
+    let poolShort = false
+    if (stone.length > 1) {
+      const wooden = inv.toolTier(bot, 'pickaxe') < 1 && inv.count(bot, 'cobblestone') < sum(0) ? 2 : 0
+      const blade = !inv.bestWeapon(bot) && !banked('stone_sword') && inv.count(bot, 'cobblestone') < 2
+      for (const [m, n] of [['stick', sum(1) + wooden + (blade ? 1 : 0)], ['cobblestone', sum(0)]]) {
+        // (a blade of the wood just felled, before the walk for the stone: with it one mob is beaten, without it none is; shelter.bladeOfWood)
+        // (its wood is felled for too, by the same trees: the kit's sticks come first and can leave two planks of eight, and the table it needs is the wooden pickaxe's as well; audit)
+        if (m === 'cobblestone' && blade) { if (poolShort) await shelter.bladeOfWood(bot, dayStop); else await craft.ensure(bot, 'wooden_sword', 1, { shouldStop: dayStop }).catch(() => false) }
+        if (!poolShort && !await craft.ensure(bot, m, n, { shouldStop: dayStop }).catch(() => false)) poolShort = true
+      }
+    }
+    for (const t of want) {
       // (the bow and arrows come out of the chest: nothing here makes them)
       if (t === 'filler') {
         // (the ONE filler getter - the scaffold's: the bank, then cobble from the mine, surface dirt last; a kit's own dirt dig
@@ -1392,8 +1988,9 @@ const TASKS = {
         log('dir', `made ${inv.count(bot, 'arrow') - a0} arrows - ${inv.count(bot, 'arrow')} for the bow`)
         continue
       }
+      if (poolShort && stone.includes(t) && (inv.count(bot, 'cobblestone') < STONE_TOOL[t][0] || inv.count(bot, 'stick') < STONE_TOOL[t][1])) { log('dir', `couldn't make ${t} - short of stone or sticks for it`); return false }
       // a worn-out tool still counts as "held": ask for one more than we have
-      const ok = await craft.ensure(bot, t, inv.count(bot, t) + 1, { shouldStop: dayStop })
+      const ok = /_boat$/.test(t) ? await craft.ensureWooden(bot, '_boat', { shouldStop: dayStop }) : await craft.ensure(bot, t, inv.count(bot, t) + 1, { shouldStop: dayStop })
       if (!ok) { log('dir', `couldn't make ${t}`); return false }
       if (/^leather_/.test(t)) { await inv.wearBestArmor(bot).catch(() => 0); log('dir', `made and wore a ${t} - no iron for that slot yet (armour ${inv.armorPoints(bot)})`) }
     }
@@ -1404,8 +2001,8 @@ const TASKS = {
   async abandonHome () {
     const h = mem.get().home
     log('dir', `abandoning the home at ${move.fmt(h)}: its ground is gone`)
-    mem.update(m => { m.home = null; m.bed = null; m.hutPlan = null; m.hut = null; m.chests = []; m.chestContents = {}; m.furnaces = []; m.tables = []; m.farm = null; m.orchard = null; m.pen = null; m.mine = null; m.bunker = null })
-    pen.setZone() // (the old pen's ground is no zone any more)
+    mem.update(m => { m.home = null; m.bed = null; m.hutPlan = null; m.hut = null; m.chests = []; m.chestContents = {}; m.furnaces = []; m.tables = []; m.farm = null; m.orchard = null; m.pen = null; m.cowPen = null; m.caneFarm = null; m.cactusFarm = null; m.mine = null; m.bunker = null })
+    pen.setZone(); pen.cows.setZone(); canefarm.applyZones(); cactusfarm.applyZones() // (the old pens' and beds' ground is no zone any more)
     try { hut.resetPlan() } catch {}
     return true
   },
@@ -1413,8 +2010,15 @@ const TASKS = {
     const j = build.getJob()
     if (j && world.dist2(bot.entity.position, j.origin) > 64) {
       // the site has to be loaded to judge the ground: walk over first
-      const r = await move.travel(bot, { x: j.origin.x - 8, y: j.origin.y, z: j.origin.z - 8 }, { range: 12, shouldStop: homewardStop, label: 'to build site' })
-      if (!r.ok) return false
+      // (THE SITE IS A PLACE ON THE MAP HERE, NOT A BLOCK: what is wanted is its ground in sight, from whichever side I come. The walk went to one
+      //  corner at the build's own height, and a build set into a hillside has that inside the rock - "a mine's way down, never a shaft", refused at
+      //  every try 237 blocks from the site, for good, 2026-12-25 14:39. So: the nearest point OUTSIDE it, 10 clear of its edge - never its middle: a target
+      //  inside the box takes the walk's legs into a build half up (legPoint keeps them out of one only while the target is outside). And a walk that ends
+      //  short of its goal with the site in sight has done its work)
+      const bx = j.box; const me = bot.entity.position
+      const by = (p, pad) => ({ x: Math.max(bx.x1 - pad, Math.min(bx.x2 + pad, Math.floor(p.x))), z: Math.max(bx.z1 - pad, Math.min(bx.z2 + pad, Math.floor(p.z))) })
+      const r = await move.travel(bot, { ...by(me, 10), y: j.origin.y }, { range: 12, anyY: true, shouldStop: homewardStop, label: 'to build site' })
+      if (!r.ok && (!move.isVerdict(r) || !bot.entity || world.dist2(bot.entity.position, by(bot.entity.position, 0)) > 64)) return false
     }
     let h = chooseHome()
     // no build to go to and someone else's place too near to settle: walk away from it, out past its grounds, and look there
@@ -1439,7 +2043,7 @@ const TASKS = {
   },
   async goHome () {
     const r = await base.goHome(bot, { shouldStop: homewardStop })
-    return r.ok
+    return r.ok || gameCalls() // (stopped for a meal is no failed walk)
   },
   async chest () {
     const r = await base.goHome(bot, { shouldStop: homewardStop })
@@ -1473,23 +2077,32 @@ const TASKS = {
     //  iron (raw iron blocks; its iron cells' ingots) and the fuel spent with it. The pieces asked for, their cost, first and no more)
     const coreShort = gearIronShort(true) > 0
     const need = ironWanted().filter(n => !(LOW_GEAR.has(n) && coreShort)).reduce((a, n) => a + IRON_COST[n], 0)
+    // (HOME WITH THE ORE FIRST: the coal and the furnaces are there. Asked at the mine's face with the 9 just dug, the bank out of reach, the smelt looked for a
+    //  jungle tree at y15, failed, and the gear waited out the back-off - after five trips of 2026-12-23 and 24)
+    // (the evening's call does not end this walk: home is where it calls to. Ended by it, the trip was a failure and backed off for nothing)
+    if (inv.count(bot, 'iron_ingot') < need && !await toTheChests('iron: its coal and its furnaces are by them', () => taskCancelled() || bot.health <= reflex.hurtLine())) return false
     // (the furnaces' iron first - a batch loaded before a restart or a dusk: taken, waited for while it smelts)
     if (inv.count(bot, 'iron_ingot') < need && smelt.furnaceCount(bot, 'iron_ingot') + smelt.furnaceCount(bot, 'raw_iron') > 0) await smelt.collectOf(bot, 'iron_ingot', { shouldStop: dayStop }).catch(() => 0)
     if (inv.count(bot, 'iron_ingot') < need && base.bankCount('iron_ingot') > 0) await base.withdraw(bot, 'iron_ingot', need - inv.count(bot, 'iron_ingot'))
     const rawWant = Math.max(0, need - inv.count(bot, 'iron_ingot'))
     if (inv.count(bot, 'raw_iron') < rawWant && base.bankCount('raw_iron') > 0) await base.withdraw(bot, 'raw_iron', rawWant - inv.count(bot, 'raw_iron'))
     const raw = Math.min(inv.count(bot, 'raw_iron'), rawWant)
+    const raw0 = inv.count(bot, 'raw_iron')
     if (raw > 0) await smelt.smeltItem(bot, 'iron_ingot', raw, { noWithdraw: true })
     let made = 0
     for (const n of ironWanted()) {
       // shield and bucket come first: don't spend their ingots on something cheaper further down the list
       // (the legs and the feet only once the core is in hand: 7 ingots with the chestplate (8) still missing made leggings,
       //  and the core's shortfall sent the next trip out ahead of the castle again; audit)
-      if (LOW_GEAR.has(n) && gearIronShort(true) > 0) continue
+      // (IN HAND, not on the way: 4 of the chestplate's 8 out of the furnace and 4 still raw read as "nothing short", and boots, a
+      //  pickaxe and a sword were made of them, 2026-12-23 19:00. The pick and the blade wait only while the core's iron is all here)
+      if (coreUnmade() && (LOW_GEAR.has(n) || (/_(pickaxe|sword)$/.test(n) && gearIronShort(true) === 0))) continue
       if (inv.count(bot, 'iron_ingot') < IRON_COST[n]) { if (n === 'shield' || n === 'bucket') break; continue }
-      if (await craft.ensure(bot, n, 1, { noWithdraw: true })) { made++; await inv.wearBestArmor(bot) }
+      // (the ingots are in hand, the line above; the shield's planks come out of the chests - never a tree looked for.
+      //  Not dayStop: a batch begun by day comes out of the furnaces after dusk, and each piece then failed with its ingots in hand; audit)
+      if (await craft.ensure(bot, n, 1, { shouldStop: () => taskCancelled() })) { made++; await inv.wearBestArmor(bot) }
     }
-    return made > 0
+    return made > 0 || inv.count(bot, 'raw_iron') < raw0 // (raw gone into the furnaces is the round's work done: the core's iron part smelted and nothing made of it yet is no failure to back off from; audit)
   },
   async ironTrip () {
     let short = gearIronShort(ironTripCore)
@@ -1498,7 +2111,7 @@ const TASKS = {
     // the shield is made (the iron decision), and the next trip goes down with it in hand. Three deaths in 1.7 hours went down
     // for all 14 of shield, chest and helmet in golden leggings and iron boots - a skeleton in the mine's caves, an enderman,
     // 2026-10-07; the arrows of a cave are what a shield stops
-    if (!inv.hasShield(bot) && ironStock() < IRON_COST.shield) { short = Math.min(short, IRON_COST.shield - ironStock()); log('dir', `ironTrip: the shield's ${short} iron first - home with it before the rest`) }
+    if (!inv.hasShield(bot) && ironStock() < IRON_COST.shield) { const sh = ironWanted().includes('shears'); short = Math.min(short, IRON_COST.shield + (sh ? IRON_COST.shears : 0) - ironStock()); log('dir', `ironTrip: the shield's${sh ? ' and the shears\'' : ''} ${short} iron first - home with it before the rest`) }
     const before = inv.count(bot, 'raw_iron')
     mining.resetTripTunnelled()
     await gatherFor('raw_iron', short)
@@ -1517,13 +2130,20 @@ const TASKS = {
     const e = expedition(); if (!e) return false
     const stop = () => taskCancelled() || nightSoon() || tooHurt()
     if (e.phase === 'back') {
-      const r = await base.goHome(bot, { shouldStop: stop })
-      if (r.ok && base.distHome(bot) < 24) { mem.set('expedition', null); log('dir', `expedition for ${e.raw}: home with ${inv.count(bot, e.raw)} ${e.raw}`) }
+      let spot = null
+      const r = await base.goHome(bot, { shouldStop: () => stop() || !!(spot = spot || wayside(e)) })
+      if (spot && !stop()) { await waysidePick(e, spot, stop); return true }
+      if (r.ok && base.distHome(bot) < 24) { mem.set('expedition', null); mem.set('buildDry', null); roundsAnew(); log('dir', `expedition for ${e.raw}: home with ${tripHas(e.raw)} ${e.raw}${(e.done || []).map(q => `, ${tripHas(q)} ${q}`).join('')}`) }
       return r.ok
     }
-    if (!e.packed && base.distHome(bot) < 64) {
-      if (inv.count(bot, 'cobblestone') < COBBLE_OUT) await base.withdraw(bot, 'cobblestone', COBBLE_OUT - inv.count(bot, 'cobblestone')).catch(() => 0)
-      e.packed = true; mem.set('expedition', e)
+    // (PACKED AS IT LEAVES: packed at the asking alone, the round that asked went on, took the window's 30 kinds back out of the
+    //  chests and would have left with them - no slot for a log, two days' walk, 2026-12-22 22:11)
+    if (base.distHome(bot) < 64 && /_log$/.test(e.raw) && e.to && !farLogsPay(e.raw, e.to)) { mem.set('expedition', null); notToday.set(e.raw, { day: day.dayNo(bot) }); return true }
+    if (!e.left && base.distHome(bot) < 64) {
+      await packOut(e.raw, e.to)
+      if (stop()) return true
+      // (the trip starts here: the night slept at home after the asking was counted as one of its MAX_NIGHTS; audit 127)
+      Object.assign(e, { left: true, nights: 0, day: day.dayNo(bot), food0: inv.foodPoints(bot) }); mem.set('expedition', e)
     }
     { const h = mem.get().home; const floor = FOOD_BACK + (h ? walkFood(world.walkTicks(bot.entity.position, h), e) : 0)
       if (inv.foodPoints(bot) < floor) { endExpedition(`food down to ${inv.foodPoints(bot)} pts - the walk home wants ${floor}`); return true } }
@@ -1532,36 +2152,103 @@ const TASKS = {
     // bot stands, as long as the nights allow (MAX_NIGHTS, the dawn rule's)
     if (e.plant) {
       const L = e.to; if (!L) { endExpedition('no land to go to'); return true }
+      // (ALL ROUND IT SEEN MEANWHILE, from the road or a trip before: nothing comes into view there - the next one, from here)
+      if (L.lead && !gather.leadOpens(L)) {
+        gather.walkedLead(L); e.searched = (e.searched || []).concat([{ x: L.x, z: L.z }])
+        const next = forage.landOrLead(bot, e.raw, bot.entity.position, e.searched)
+        if (!next) { endExpedition(`no more country to look for ${e.raw} in`); return true }
+        e.to = { x: next.x, z: next.z, biome: next.biome, lead: !!next.lead }; mem.set('expedition', e)
+        log('dir', `expedition for ${e.raw}: all the country round the ${L.biome} at ${L.x},${L.z} is seen already - to the ${next.biome} ${Math.round(next.d)}b on instead`)
+        return true
+      }
+      // (PAST ITS NIGHTS IT LOOKS WHERE IT IS, and at the lead it was let go on to: no other lead is set out for. The land in view on the way to one is still gone to; audit 334)
+      if (L.lead && e.nights >= MAX_NIGHTS && !(e.last && world.dist2(L, e.last) <= 1) && !forage.landLead(e.raw, bot.entity.position, e.searched || [])) {
+        // (asked once a lead, as it is set out for: asked at every step, the food a day's walk eats turned it round halfway there; audit)
+        if (!onlyThisLeft(e)) { endExpedition(`${e.nights} nights out, and the last look showed none`); return true }
+        e.last = { x: L.x, z: L.z }; mem.set('expedition', e)
+      }
+      if (L.lead && (e.searched || []).length && !leadGoesOn(e, L)) { endExpedition('the next country to look in is not worth the walk'); return true }
+      // (A LEAD IS WALKED TILL ITS LAND IS IN VIEW - on the way or from where it ends - and the next one starts there)
+      const found = () => L.lead ? forage.landLead(e.raw, bot.entity.position, e.searched) : null
       const me = bot.entity.position
-      if (world.dist2(me, L) > 16) {
-        const r = await move.travel(bot, { x: L.x, y: Math.floor(me.y), z: L.z }, { range: 16, shouldStop: stop, label: 'to the ' + L.biome, anyY: true })
-        if (!r.ok) {
+      // (a lead is a point of a map, in the sea or on a peak as well: near enough to look round from is there)
+      const near = L.lead ? 48 : 16; let rim = false // (rim: as near as a monument there lets it)
+      if (world.dist2(me, L) > near) {
+        let spot = null
+        const r = await move.travel(bot, { x: L.x, y: Math.floor(me.y), z: L.z }, { range: near, shouldStop: () => stop() || !!found() || !!(spot = spot || wayside(e, true)), label: 'to the ' + L.biome, anyY: true, look: !!L.lead })
+        rim = r.why === 'monument'
+        if (spot && !stop()) {
+          await waysidePick(e, spot, stop)
+          // (its own kind by the way, and all of it: no walk on for more)
+          const got = tripHas(e.raw); if (e.n > 0 && got >= e.n && !(e.done || []).includes(e.raw) && !goneOn(e, got, 'by the way')) endExpedition(`+${got} ${e.raw} by the way`)
+          return true
+        }
+        if (!r.ok && !found()) {
           if (stop()) return true
           e.dry++; mem.set('expedition', e)
-          if (e.dry >= 3) endExpedition(`the ${L.biome} at ${L.x},${L.z} would not be reached (${r.why || 'no way'})`)
+          if (e.dry >= 3 && L.lead) gather.walkedLead(L) // (no way there: the next expedition takes another, not this one again; audit)
+          // (A SPIRE NOBODY GETS UP is not the whole land: the rest of it in view is still looked at, this one not again this trip; audit 334)
+          if (e.dry >= 3) {
+            const rest = L.lead ? null : forage.landLead(e.raw, bot.entity.position, (e.searched || []).concat([{ x: L.x, z: L.z }])); const why = `the ${L.biome} at ${L.x},${L.z} would not be reached (${r.why || 'no way'})`
+            if (rest && rest.d < 300) { e.searched = (e.searched || []).concat([{ x: L.x, z: L.z }]); e.to = { x: rest.x, z: rest.z, biome: rest.biome, lead: false }; e.dry = 0; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: ${why} - on to the ${rest.biome} ${Math.round(rest.d)}b off`) } else endExpedition(why)
+          }
           return false
         }
       }
-      const got0 = inv.count(bot, e.raw)
-      await forage.landSearch(bot, e.raw, Math.max(1, e.n || 1), L, { shouldStop: stop })
-      const got = inv.count(bot, e.raw) - got0
-      if (got > 0) { endExpedition(`+${got} ${e.raw} in the ${L.biome}`); return true }
+      if (L.lead) {
+        gather.lookRound(bot)
+        // (LOOKED ROUND FROM NEAR IT IS WALKED: within 16 alone, four of the twelve stops of 2026-12-24 - the boat ashore 18 to 25 off - were forgotten, and the next
+        //  expedition set out for the first of them again. Its land in view on the way there is no look from it)
+        if (rim || world.dist2(bot.entity.position, L) <= 64) gather.walkedLead(L)
+        e.searched = (e.searched || []).concat([{ x: L.x, z: L.z }])
+        const next = forage.landOrLead(bot, e.raw, bot.entity.position, e.searched)
+        if (!next) { endExpedition(`no more country to look for ${e.raw} in`); return true }
+        e.to = { x: next.x, z: next.z, biome: next.biome, lead: !!next.lead }; e.dry = 0; mem.set('expedition', e)
+        log('dir', `expedition for ${e.raw}: ${next.lead ? `none of its land in view from the ${L.biome} - on to the ${next.biome} ${Math.round(next.d)}b on, unseen country round it` : `the ${next.biome} in view ${Math.round(next.d)}b off, where it grows`}`)
+        return true
+      }
+      const got0 = tripHas(e.raw); const visits = () => { const t = (((mem.get().plantLandTried || {})[e.raw]) || []).find(q => world.dist2(q, L) < 64); return t ? t.n || 1 : 0 }; const seen0 = visits()
+      // (a dug one's patch: THE WHOLE BUILD'S SHORTFALL, a packful at most - booked for what the band waits on, days of walking fetched a handful; audit)
+      let whole = 0; if ((forage.spec(e.raw) || {}).kind === 'dig') { try { const cs = build.cachedStatus(bot); whole = cs ? Math.min(tripRoom(), mats.planFor(bot, cs.need).raw[e.raw] || 0) : 0 } catch {} }
+      await forage.landSearch(bot, e.raw, Math.max(1, e.n || 1, whole), L, { shouldStop: stop, beside: r => besidePick(r, stop) })
+      const got = tripHas(e.raw) - got0
+      if (got > 0) {
+        // (A FEW OF WHAT IT CAME FOR, AND MORE OF ITS COUNTRY ROUND IT: with nothing else to place it looks on - one lone cactus of the 72 at a desert's edge was "+1", and home 3900 blocks; 2026-12-24.
+        //  Bounded as the empty looks are: no land twice in a trip, and the dawn rule's food)
+        const cs = build.cachedStatus(bot); const seen = (e.searched || []).concat([{ x: L.x, z: L.z }])
+        // (a cactus is grown by home from a seed or three: no more of it is looked for past them - cactusfarm.js)
+        const more = e.n > 0 && tripHas(e.raw) < (e.raw === 'cactus' ? Math.min(e.n, 3) : e.n) && inv.freeSlots(bot) > 2 && cs && buildDry(cs.name, false) ? forage.landLead(e.raw, bot.entity.position, seen) : null
+        if (more && world.walkTicks(bot.entity.position, { x: more.x, y: bot.entity.position.y, z: more.z }) <= LAST_LEG) { // (half a day's walk: nearer than anything home is)
+          if (stop() && visits() <= seen0) return true // (the look cut short by the night: this land again)
+          e.searched = seen; e.to = { x: more.x, z: more.z, biome: more.biome, lead: false }; e.dry = 0; mem.set('expedition', e)
+          log('dir', `expedition for ${e.raw}: +${got} in the ${L.biome}, ${tripHas(e.raw)} of ${e.n} - on to the ${more.biome} ${Math.round(more.d)}b on`)
+          return true
+        }
+        if (!goneOn(e, got)) endExpedition(`+${got} ${e.raw} in the ${L.biome}`)
+        return true
+      }
       // (THE NEXT LAND CHOSEN EVEN WHEN THE NIGHT STOPPED THE LOOK: it walks nowhere - the next day's travel does - and a land
       //  whose second empty look ended at dusk was kept as the target, the next dawn's first look its third, 2026-11-15 14:02.
       //  Only for a land the look gave up - its second empty one: a look cut short by a call two seconds in is no look)
-      if (stop() && !(((mem.get().plantLandTried || {})[e.raw]) || []).some(t => world.dist2(t, L) < 64 && (t.n || 1) >= 2)) return true
+      // (A LOOK THAT WAS MADE IS ONE, dusk or no: the land's own record says so. Three stops round the badlands and the night came - the next dawn's look was that same ground again; 2026-12-24)
+      if (stop() && visits() <= seen0 && visits() < 2) return true
       // (NEVER BACK TO A LAND THIS TRIP SEARCHED: one empty look leaves a land "once more another day" (n 1), and the next land
       //  from the old meadow was the 776b one just searched, 211b back - the walk there and back for one more look, 2026-11-15
       //  13:41. The trip's own list; another day's trip may look again)
       e.searched = (e.searched || []).concat([{ x: L.x, z: L.z }])
-      const next = forage.landLead(e.raw, bot.entity.position, e.searched)
-      if (next) { e.to = { x: next.x, z: next.z, biome: next.biome }; e.dry = 0; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: none in the ${L.biome} - on to the ${next.biome} ${Math.round(next.d)}b on`); return true }
+      // (gone on from a first haul: the one spot seen was the reason, not a search from land to land with the haul on our back; audit 317)
+      if ((e.done || []).length) { endExpedition(`none of it left at the ${L.biome}, and ${e.done.join(', ')} in the pack`); return true }
+      const next = forage.landOrLead(bot, e.raw, bot.entity.position, e.searched)
+      if (next && next.lead && tripHas(e.raw) > 0) { endExpedition(`+${tripHas(e.raw)} ${e.raw}, and no more of its land in view`); return true } // (not carried on into unseen country; audit 336)
+      if (next) { e.to = { x: next.x, z: next.z, biome: next.biome, lead: !!next.lead }; e.dry = 0; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: none in the ${L.biome} - on to the ${next.biome} ${Math.round(next.d)}b on`); return true }
       endExpedition(`no more land of ${e.raw} known`); return true
     }
     const before = inv.count(bot, e.raw)
     const room = tripRoom()
     if (room < 64) { endExpedition('the pack is full'); return true }
-    await gather.chop(bot, new RegExp(`^${e.raw}$`), room, { shouldStop: stop, leaves: true, expedition: true })
+    // (the crowns stripped only while the orchard wants that wood's saplings - its own rule, as every other chop: always here,
+    //  6 to 33s a tree of 5 logs went to leaves with 38 spruce saplings banked and an orchard that grows nothing, 2026-12-22)
+    await gather.chop(bot, new RegExp(`^${e.raw}$`), room, { shouldStop: stop, leaves: orchard.wantSaplings(bot, demandTrees, e.raw) > 0, expedition: true })
     const o = gather.lastChopOutcome()
     const got = inv.count(bot, e.raw) - before
     if (got > 0) forage.noteTrip(e.raw, got, 'expedition')
@@ -1576,7 +2263,7 @@ const TASKS = {
       const lv = world.findBlocks(bot, /^dark_oak_leaves$/, { maxDistance: 4.5, count: 100, point: bot.entity.position.offset(0, 1.6, 0),
         filter: b => { try { const pr = b.getProperties(); return pr.persistent === false || pr.persistent === 'false' } catch { return false } } })
       let broke = 0
-      for (const b of lv) { if (stop()) break; if (act.reach(bot, b.position, 4.5) && await act.dig(bot, b.position, { timeoutMs: 3000, noWalk: true }).catch(() => false)) broke++ }
+      for (const b of lv) { if (stop()) break; if (act.reach(bot, b.position, act.ARM) && await act.dig(bot, b.position, { timeoutMs: 3000, noWalk: true, reachMax: act.ARM }).catch(() => false)) broke++ }
       await act.collectDrops(bot, { radius: 10, maxMs: 8000 }).catch(() => {})
       if (!stop()) { await move.sleep(5000); await act.collectDrops(bot, { radius: 10, maxMs: 5000 }).catch(() => {}) }
       const s1 = inv.count(bot, 'dark_oak_sapling')
@@ -1629,7 +2316,9 @@ const TRIP_MARGIN = 4 // (slots a trip's emptying leaves over its own haul: what
 //  kind a slot and the stone by stacks. A raw_iron trip left with its room 5 - one stack of iron and the margin - and was
 //  "pack full - taking the haul home" three minutes in, no iron yet, a 54b walk each way, 2026-11-15 09:34)
 const MINE_MARGIN = 10
-function tripMined (raw) { return raw === 'cobblestone' || raw === 'fuel' || !!(craft.GATHER[raw] && craft.GATHER[raw].ore) }
+// (obsidian with no diamond pickaxe: the trip is the mine's - its iron, its diamonds - before a block of obsidian is dug. Sized
+//  for four of those, five slots, the pack was full on the third iron ore and the whole trip given up, 2026-12-23)
+function tripMined (raw) { return raw === 'cobblestone' || raw === 'fuel' || !!(craft.GATHER[raw] && craft.GATHER[raw].ore) || (raw === 'obsidian' && inv.toolTier(bot, 'pickaxe') < 4) }
 function tripRoom () { return Math.max(1, inv.freeSlots(bot) - 2) * 64 }
 // Trees the build still needs: its logs and its fuel as charcoal (8/7 logs a unit), over the logs a tree gives (what the
 // orchard's own harvests have given, 5 - the wild oaks round Notre-Dame - until it has any). Updated whenever the
@@ -1653,6 +2342,41 @@ function ripeTrees (op) {
   ripeMemo = { at: Date.now(), list, kinds: [...kinds] }
   return ripeMemo
 }
+// The cattle pen's: the leather the whole build is short of (the saved plan's), the same spare wheat
+// WHAT A TASK BROUGHT COMES OFF THE SHORTFALL AT ONCE: worked out by the castle's home jobs, once a round, it stood at 13 cane short with 39 just
+// cut and banked - and the walk to the cane went twice in one day, nothing built all of it, 2026-12-23 11:07-11:14. In hand and in the chests,
+// before the task and after; a plan worked out anew meanwhile has counted it
+const SHORT_OF = { cane: 'sugar_cane', leather: 'leather', honey: 'honeycomb', string: 'string', iron: 'raw_iron', ...Object.fromEntries(DEEP_ORES.map(r => [r, r])) }
+function holdings () { const p = mem.get().orchardPlan; if (!p) return null; const n = {}; for (const k of Object.keys(SHORT_OF)) if (p[k] > 0) n[k] = inv.count(bot, SHORT_OF[k]) + base.bankCount(SHORT_OF[k]); return { p, n } }
+function tookOff (was) {
+  if (!was || mem.get().orchardPlan !== was.p) return
+  const got = {}; for (const k of Object.keys(was.n)) { const d = inv.count(bot, SHORT_OF[k]) + base.bankCount(SHORT_OF[k]) - was.n[k]; if (d > 0) got[k] = d }
+  if (Object.keys(got).length) mem.update(m => { for (const k of Object.keys(got)) m.orchardPlan[k] = Math.max(0, m.orchardPlan[k] - got[k]) })
+}
+function cowArgs () { const p = orchardPlan(); return { wanted: (p && p.leather) || 0, wheat: penArgs().wheat } }
+// THE HERD'S WHEAT: what pack and bank lack of `n` while a stocked cattle pen has leather to grow - two a calf, ~400 for the 200
+// leather. The crop was cut for bread alone, only when the bread ran low, and all of it baked: the herd had the bank's 58
+const HERD_LOW = 40; const HERD_FULL = 60 // (four visits' and six: ten fed a visit)
+// (THE HERD GROWS THE LEATHER: its breeders penned, and wheat for them to hand or a farm to cut it from - with neither, ten or fewer
+//  stay ten or fewer and never a hide of them; audit)
+function herdGrows () { return pen.cows.growing(bot) && (!!farm.farm() || cowArgs().wheat >= 2) }
+function herdWheat (n) {
+  const p = pen.cows.pen(); if (!p || cowArgs().wanted <= 0 || !((pen.cows.observe(bot) || { n: 0 }).n > 0)) return 0
+  return Math.max(0, n - inv.count(bot, 'wheat') - base.bankCount('wheat'))
+}
+// The full nest a harvest now has the day for: the way there by home (the shears, the campfire), and a minute's work
+const HONEY_WORK = 600
+// (the plan's, and the wax the standing build's copper is drawn with - build.combsShort)
+function honeyShort () { const p = orchardPlan(); return Math.max((p && p.honey) || 0, build.combsShort(bot)) }
+function honeyReady () {
+  if (!(honeyShort() > 0)) return null
+  const n = forage.ripeNest(bot); if (!n) return null
+  let t = world.tod(bot); if (t >= 23000) t -= 24000
+  const me = bot.entity.position; const h = mem.get().home || me
+  return 12000 - t > world.walkTicks(me, h) + world.walkTicks(h, n.position) + HONEY_WORK ? n : null
+}
+// The cane farm's arguments: the cane to hand and what the whole build is short of (the saved plan's - orchardPlan)
+function caneArgs () { const p = orchardPlan(); return { cane: inv.count(bot, 'sugar_cane') + base.bankCount('sugar_cane'), short: (p && p.cane) || 0 } }
 // Wool the build still needs (its plan's raw wool), with demandTrees: the sheep pen is built for it.
 let demandWool = 0
 const cellCost = new Map() // item -> { raws, c }: one cell's raw cost by its recipe (stock-free) - pickRaw's order
@@ -1663,7 +2387,7 @@ function penArgs () {
   const wheat = inv.count(bot, 'wheat') + base.bankCount('wheat')
   // (the bed's 3 when there is none: with the build's wool skipped the pen would never be sheared for it)
   const bedWool = mem.get().bed || shelter.hasBedItem(bot) ? 0 : 3
-  return { woolWanted: demandWool + bedWool, wheat: Math.max(0, wheat - (foodStock() < FOOD_WANTED ? 9 : 0)) }
+  return { wanted: demandWool + bedWool, wheat: Math.max(0, wheat - (foodStock() < FOOD_WANTED ? 9 : 0)) }
 }
 // (every log the orchard can grow, the class and each species - an exact-wood build asks for spruce_log and oak_log, never
 //  'log': the castle 1000 spruce logs short sized its orchard to 23 trees, 2026-10-06. In squares and singles apart, each by
@@ -1674,29 +2398,36 @@ const WINDOW_LAYERS = 4 // the layers above the lowest unfinished one the builde
 function stock (name) { return inv.count(bot, name) + base.bankCount(name) }
 // a build cell takes whatever may stand in for its item (any wood of the form, dirt for grass): by pool
 function stockOf (name) { return mats.stock(bot, name) }
+function toSmelt (name) { return name === 'cactus' ? cactusfarm.spare(bot) : stockOf(name) } // (the farm's seed is no furnace's)
 async function withdrawOf (name, want) { return mats.withdrawPool(bot, name, want) }
 // The window's blocks out of the chest while two slots stay free (the pickups on the way): a stack of every kind first -
 // the one-offs (a button, a flower) often anchor the band's lowest cells, and four stacks of stone taken first left no
 // room for them (audit 2026-09-27) - then the big kinds topped up to four stacks
 // THE WINDOW'S ORDER - the band's waited and anchor kinds first, then the most cells ready, then layer, then count: what the
 // withdraw takes first, and what a trip's emptying puts in the chest last (gatherForInner, read backwards; audit 38)
-function windowOrder (needs, lowY = {}, ready = null) {
-  const firsts = [...new Set([mem.get().buildWaiting, ...(typeof build.missingAnchors === 'function' ? build.missingAnchors() : [])].filter(nm => nm && needs[nm] != null))]
+// (lead: kinds given a slot of their own this round, right after the band's - a pair's missing half)
+function windowOrder (needs, lowY = {}, ready = null, lead = []) {
+  const firsts = [...new Set([mem.get().buildWaiting, ...(typeof build.missingAnchors === 'function' ? build.missingAnchors() : []), ...lead].filter(nm => nm && needs[nm] != null))]
   const rank = nm => { const i = firsts.indexOf(nm); return i < 0 ? Infinity : i }
   const y = it => lowY[it] != null ? lowY[it] : Infinity
   const rdy = nm => (ready && ready[nm]) || 0
   const order = Object.entries(needs).sort((a, b) => (rank(a[0]) - rank(b[0])) || (rdy(b[0]) - rdy(a[0])) || (y(a[0]) - y(b[0])) || (b[1] - a[1]))
   return { firsts, y, order }
 }
-async function withdrawWindow (needs, lowY = {}, ready = null) {
+// THE OTHER HALF: the two-step cells' item in the chests whose partner lies in the pack, the most cells first - [item, cells, partner]
+function pairMates (pairs) {
+  const out = []
+  for (const [a, b, n] of pairs || []) for (const [held, miss] of [[a, b], [b, a]]) if (countOf(held) > 0 && countOf(miss) === 0 && base.bankCount(miss) > 0) out.push([miss, Math.min(n, countOf(held)), held])
+  return out.sort((p, q) => q[1] - p[1])
+}
+async function withdrawWindow (needs, lowY = {}, ready = null, pairs = null) {
   // (THE CHESTS FIRST: the window's blocks the bank holds come only from chests within the withdraw's own walk
   //  (base.WITHDRAW_WALK) - from further out it took nothing, silently. A pumpkin trip for nothing ended 97b out, the pack
   //  emptied into the chests for it, and the round went on from there: the step ran without the 113 dark_oak_stairs the
   //  band waited on, 3 placed in 104s ("band anchored by dark_oak_stairs (not in hand)"), 2026-11-15 05:56-05:58. Home
   //  first when the bank holds what the window wants and no chest is in that walk - every caller, one number; audit F36-1)
-  if (!dayStop() && (mem.get().chests || []).length && !base.chestWithinWalk(bot) && Object.entries(needs).some(([nm, n]) => n - countOf(nm) > 0 && base.bankCount(nm) > 0)) {
-    log('dir', `window withdraw: the chests are past the withdraw's walk (${Math.round(base.distHome(bot))}b from home) with the window's blocks in them - home first`)
-    await base.goHome(bot, { shouldStop: dayStop }).catch(() => null)
+  if (!dayStop() && Object.entries(needs).some(([nm, n]) => n - countOf(nm) > 0 && base.bankCount(nm) > 0)) {
+    await toTheChests("window withdraw: the window's blocks are in them")
   }
   // (the item the band waits on first: taken in the window's own order, the pack filled with trapdoors, signs, stairs and
   //  a grindstone before it came to stone_bricks - the band "waited on stone_bricks" for an hour with 875 in the chest,
@@ -1705,6 +2436,7 @@ async function withdrawWindow (needs, lowY = {}, ready = null) {
   //  grindstone for the upper floors come last, never the next layer's stone; audit)
   // (EVERY item the band's anchors miss goes first, the one named first of them: one named a round, the band anchored by two
   //  - a birch fence gate and dark oak stairs - got one each round and the stairs never fitted, 2026-10-03)
+  const mates = pairMates(pairs)
   const { firsts, y, order } = windowOrder(needs, lowY, ready)
   // (WHAT CAN GO IN NOW BEFORE WHAT CANNOT - ready, build.nextNeeds' count of the window's cells that can take their block
   //  as the walls stand (the band's own floor a thousand each): in layer order alone the pack's 14 free kinds went to one-offs
@@ -1724,12 +2456,12 @@ async function withdrawWindow (needs, lowY = {}, ready = null) {
   //  window, took a handful of one-offs and never came to the band's own stone: "band anchored by stone (not in hand)", the
   //  step 1s, the round over to fetch 16 from the chest - 10 of 13 rounds placed nothing, 2026-10-07. What the window places
   //  none of goes to the chests first, by the deposit task's own rule (depositKeep), at home where the withdraw is anyway)
-  if (inv.freeSlots(bot) < Math.min(Object.keys(needs).length + 2, 12) && depositHaulSize() > 0) await base.depositAll(bot, { keep: (b, i) => Math.max(depositKeep(b, i), build.FILLER_ITEMS.test(i.name) ? build.SCAFFOLD_WANT : 0) }).catch(() => false) // (the scaffold's stock stays: ensureScaffold just took it)
+  if (inv.freeSlots(bot) < Math.min(Object.keys(needs).length + 2, 12) && depositHaulSize(stockKeep) > 0) await base.depositAll(bot, { shouldStop: dayStop, keep: stockKeep }).catch(() => false) // (the scaffold's stock stays: ensureScaffold just took it)
   const heads = firsts.filter(nm => countOf(nm) === 0 && stockOf(nm) > 0)
   // (room for the heads AND the withdraw's own free slots - BAND_KEEP_FREE: room for heads + 1 left 3 free, the withdraw keeps
   //  3 free, and 0 of the band's two kinds came out - "no room for dark_oak_stairs, stripped_spruce_log ... 3 slots free",
   //  the step ended on dark_oak_stairs "not in hand" with 13 in the chest, 2026-10-07 11:51. One number for both)
-  const putBack = await roomForBand(heads, firsts, needs, y, Math.min(heads.length, 6) + BAND_KEEP_FREE)
+  const putBack = await roomForBand(heads, [...firsts, ...mates.map(m => m[2])], needs, y, Math.min(heads.length, 6) + BAND_KEEP_FREE)
   // (ONE PLAN A ROUND: what roomForBand put back for the band is not this round's to take again - the same signs and doors went
   //  into the chest and out of it in the same second, twice, 2026-10-07 12:29/12:31. The band's kinds lead the list, and the
   //  withdraw keeps their slots across the chests - base.withdrawPlan)
@@ -1739,9 +2471,9 @@ async function withdrawWindow (needs, lowY = {}, ready = null) {
   // round as "the window's own" they were the reason nothing else was taken: 2 slots free, the withdraw returned at once.
   // Never the band's waited kinds, the kit's keep or the scaffold's stock; what goes back is not taken again this round
   if (ready) {
-    const keep = nm => Math.max(base.keepCount(bot, { name: nm }), build.FILLER_ITEMS.test(nm) ? build.SCAFFOLD_WANT : 0)
+    const keep = nm => Math.max(base.keepCount(bot, { name: nm }), build.scaffoldKeep(nm))
     const incoming = order.filter(([nm]) => rdy(nm) >= 1 && countOf(nm) === 0 && base.bankCount(nm) > 0).length
-    const room = Math.min(incoming, 12) + BAND_KEEP_FREE
+    const room = Math.min(incoming, build.PACK_KINDS) + BAND_KEEP_FREE
     if (incoming && inv.freeSlots(bot) < room) {
       const idle = [...new Set(inv.items(bot).map(i => i.name))].filter(nm => needs[nm] != null && rdy(nm) < 1 && !firsts.includes(nm) && keep(nm) !== Infinity && inv.count(bot, nm) > keep(nm)).sort((a, b) => (rdy(a) - rdy(b)) || (y(b) - y(a)))
       const back = new Map(); let free = inv.freeSlots(bot)
@@ -1753,14 +2485,49 @@ async function withdrawWindow (needs, lowY = {}, ready = null) {
       }
     }
   }
-  const plan = order.filter(([name]) => !putBack.has(name))
+  // BOTH HALVES OR NEITHER: a trip brought 34 grass home for 33 tall grass and had put their bone meal in the chest for its room; three
+  // slots free, the withdraw's own, no meal came out and the step went out with the grass alone, 2026-12-23 09:43. The missing half gets
+  // its slot from the kind in the pack that opens the fewest cells now, and only from one that opens fewer than the pair does
+  // (BY THE WINDOW'S OWN ORDER, its cells ready like any kind's: only a half whose turn comes after the last free slot is given one, and only that
+  //  one goes ahead of the order - put first for the slots already free, five one-cell plants for the pots took them from stone with 125 cells
+  //  ready. A pack's kind is worth what it may stand in for too - 60 birch stairs for the jungle stairs' cells read as nothing and went back.
+  //  What goes back for a half is together worth less than the half, or nothing goes; one deposit for them all; audit)
+  const lead = []
+  if (mates.length) {
+    const keep = k => Math.max(base.keepCount(bot, { name: k }), build.scaffoldKeep(k))
+    const slotsOf = k => inv.items(bot).filter(i => i.name === k).length
+    const own = new Set([...firsts, ...pairs.flatMap(p => [p[0], p[1]])])
+    const worth = new Map()
+    for (const k of new Set(inv.items(bot).map(i => i.name))) { if (own.has(k) || keep(k) !== 0 || /^shears$|bucket$|^flint_and_steel$/.test(k) || ((bot.registry || {}).foodsByName || {})[k] || firsts.some(nm => takenFor(nm, k))) continue; let w = rdy(k); for (const nm of Object.keys(needs)) if (nm !== k && rdy(nm) > w && takenFor(nm, k)) w = rdy(nm); worth.set(k, w) }
+    const spare = [...worth.keys()].sort((a, b) => (worth.get(a) - worth.get(b)) || (slotsOf(a) - slotsOf(b)))
+    // (a kind only topped up counts too: the withdraw's plan gives it a slot of its own - base.withdrawPlan)
+    const line = order.filter(([nm, n]) => !putBack.has(nm) && countOf(nm) < Math.min(n, 64) && base.bankCount(nm) > 0).map(([nm]) => nm)
+    const led = firsts.filter(nm => line.includes(nm)).length // (the band's own: ahead of any half)
+    const give = new Set(); const said = []
+    let free = inv.freeSlots(bot) - BAND_KEEP_FREE
+    for (const [nm, cells, held] of mates) {
+      const at = line.indexOf(nm); if (at < 0 || at < free) continue // (its turn comes)
+      const need = Math.max(free, led + lead.length) + 1 // (one slot more: nothing in the line before it loses its own)
+      const go = []; let f = free; let w = 0
+      for (const k of spare) { if (f >= need || w + worth.get(k) >= cells) break; go.push(k); f += slotsOf(k); w += worth.get(k) }
+      if (f < need) continue
+      for (const k of go) { give.add(k); spare.splice(spare.indexOf(k), 1) }
+      line.splice(at, 1); line.splice(led + lead.length, 0, nm); lead.push(nm); free = f
+      said.push(`${nm} (${cells} cells want it with the ${held} in the pack)`)
+    }
+    if (give.size) {
+      await base.depositAll(bot, { keep: (b, i) => give.has(i.name) ? 0 : Infinity }).catch(() => false)
+      for (const k of give) putBack.add(k)
+      log('dir', `room for ${said.join(', ')} - ${[...give].join(', ')} back to the chest, ${inv.freeSlots(bot)} slots free`)
+    }
+  }
+  const plan = (lead.length ? windowOrder(needs, lowY, ready, lead).order : order).filter(([name]) => !putBack.has(name))
   // (measurement only: what the window asks for, in its order, against the pack and the bank - the first round after a
   //  restart took a handful of one-offs and none of the band's own blocks, twice, 2026-11-14 21:37 and 21:44)
   log('dir', `window withdraw: ${plan.length} kinds wanted, ${inv.freeSlots(bot)} slots free - ${plan.slice(0, 8).map(([nm, n]) => `${nm} x${n} (pack ${countOf(nm)}, bank ${base.bankCount(nm)}, ready ${Math.round(rdy(nm) * 100) / 100})`).join(', ')}`)
   // (each pass in ONE round of chest openings - base.withdrawMany, the exact items in the band's order; then, kind by kind, only
   //  what a stand-in must cover - a birch stair for a jungle stair: withdrawOf's pool)
   for (const cap of [64, 64 * 4]) {
-    if (inv.freeSlots(bot) < 2) return
     const list = plan.map(([name, n]) => [name, Math.min(n, cap) - countOf(name)]).filter(([, w]) => w > 0)
     // (three slots kept, not two: the pickups on the way take two, and the band's next anchor - found only by the step - its own)
     await base.withdrawMany(bot, list.map(([name, w]) => [name, Math.min(w, base.bankCount(name))]), { keepFree: BAND_KEEP_FREE }).catch(() => ({}))
@@ -1785,7 +2552,7 @@ const BAND_KEEP_FREE = 3
 async function roomForBand (heads, waited, needs, y, room) {
   if (!heads.length || inv.freeSlots(bot) >= room) return new Set()
   const free0 = inv.freeSlots(bot)
-  const keep = nm => Math.max(base.keepCount(bot, { name: nm }), build.FILLER_ITEMS.test(nm) ? build.SCAFFOLD_WANT : 0)
+  const keep = nm => Math.max(base.keepCount(bot, { name: nm }), build.scaffoldKeep(nm))
   const lowHead = Math.min(...heads.map(y))
   const slotsOf = nm => inv.items(bot).filter(i => i.name === nm).length - Math.ceil(keep(nm) / 64)
   const names = [...new Set(inv.items(bot).map(i => i.name))].filter(nm => !waited.includes(nm) && keep(nm) !== Infinity && inv.count(bot, nm) > keep(nm) && !/^shears$|bucket$|^flint_and_steel$/.test(nm) && !((bot.registry || {}).foodsByName || {})[nm]) // (the hands' own never, in any tier - a pour's water bucket at the band went to the chest; audit)
@@ -1800,7 +2567,8 @@ async function roomForBand (heads, waited, needs, y, room) {
   return noRetake
 }
 function countOf (name) { return mats.held(bot, name) }
-function windowNeeds () { return typeof build.nextNeeds === 'function' ? build.nextNeeds(bot, WINDOW_LAYERS) : {} }
+// (work: as high as a step's work goes - what the pack holds and the home crafts make; the trips and the mine read the next layers alone; audit)
+function windowNeeds (work = false) { return typeof build.nextNeeds === 'function' ? build.nextNeeds(bot, WINDOW_LAYERS, null, null, null, { work }) : {} }
 // THE BUILD'S OWN DRAW is no haul: the castle round withdrew the window's blocks and the deposit rule banked them straight back
 // - "16 oak_leaves taken out ... back to the build", then "home with 66 items to store", then 64 taken out again, a minute a
 // round, 2026-10-04. The window's needs (cached 30s - nextNeeds is a pass over the box) are kept by the deposit
@@ -1808,7 +2576,7 @@ function windowNeeds () { return typeof build.nextNeeds === 'function' ? build.n
 //  band rose to y129 had no dark oak planks in it; audit 2026-10-07)
 let winKeepMemo = { at: 0, v: {}, sig: '' }
 function bandSig () { try { return `${mem.get().buildWaiting || ''}|${(build.missingAnchors() || []).join(',')}` } catch { return '' } } // (not the placed count: nextNeeds is a pass over the box, and decide() asks this every loop - body first)
-function windowKeep () { const sig = bandSig(); if (Date.now() - winKeepMemo.at > 30000 || sig !== winKeepMemo.sig) { let v = {}; try { v = build.getJob() ? windowNeeds() : {} } catch {} winKeepMemo = { at: siteKnown() ? Date.now() : 0, v, sig } } return winKeepMemo.v } // (a reading off an unloaded site is no memo: asked again next call)
+function windowKeep () { const sig = bandSig(); if (Date.now() - winKeepMemo.at > 30000 || sig !== winKeepMemo.sig) { let v = {}; try { v = build.getJob() ? windowNeeds(true) : {} } catch {} winKeepMemo = { at: siteKnown() ? Date.now() : 0, v, sig } } return winKeepMemo.v } // (a reading off an unloaded site is no memo: asked again next call)
 // (THE SITE READ ONCE SINCE THIS START: a job and its chunks loaded - build.siteLoaded. Before it - the first seconds after a
 //  restart - every cell reads not done, the window is the base layer's, and the keep built on it is no keep at all. Only
 //  until then: away on a trip the site is unloaded too, and a keep of every build item there would take the planner's
@@ -1836,7 +2604,10 @@ function bandKeep (i) {
   return 0
 }
 function depositKeep (b, i) { return base.depositKeepOf(b, i) }
-function depositHaulSize () { let n = 0; const seen = new Set(); for (const it of inv.items(bot)) { if (seen.has(it.name)) continue; seen.add(it.name); const k = depositKeep(bot, it); if (k !== Infinity) n += Math.max(0, inv.count(bot, it.name) - k) } return n }
+// (AND WITH THE SCAFFOLD'S STOCK, while there is a build: over the build's claim on the kind, as ensureScaffold stocks it - the larger of the two put 40 of a claimed
+//  cobblestone back each round. And what counts as haul at home: over the kit's 16 the stack was 48 of the 64 that send the body to the chests; audit)
+function stockKeep (b, i) { const k = depositKeep(b, i); const s = build.getJob() ? build.scaffoldKeep(i.name) : 0; return s && k !== Infinity ? Math.max(k, base.buildNeedOf(i.name) + s) : k }
+function depositHaulSize (keepOf = depositKeep) { let n = 0; const seen = new Set(); for (const it of inv.items(bot)) { if (seen.has(it.name)) continue; seen.add(it.name); const k = keepOf(bot, it); if (k !== Infinity) n += Math.max(0, inv.count(bot, it.name) - k) } return n }
 // the nearest natural wood growing around here (what the castle's wood cells will be made of)
 function nearestWood () {
   // (not the build's own species - wood for fuel is any other tree; preferredWood keeps the same rule)
@@ -1849,6 +2620,7 @@ function nearestWood () {
 // covers (never a walk to the trees from here - a fuel shortfall is gathered like any raw), loaded across the
 // home furnaces and collected on a later pass (waiting at the furnace cost minutes a batch).
 async function loadSmelt (input, n, stop = null) {
+  if (input === 'cactus') { n = Math.min(n, cactusfarm.spare(bot)); if (n <= 0) return 0 }
   const room = Math.max(0, inv.freeSlots(bot) - 3) * 64
   if (inv.count(bot, input) < n) await base.withdraw(bot, input, Math.min(n - inv.count(bot, input), room)).catch(() => 0)
   const k = Math.min(n, inv.count(bot, input))
@@ -1878,7 +2650,8 @@ async function processAtHome (stop = dayStop) {
   // (kept in memory: the orchard's demand and the whole build's log shortfall by species. Held only in this module, a restart
   //  zeroed it until the next castle round's home jobs - the planting rung ran in between "0 squares and 0 singles wanted"
   //  with the castle ~700 spruce logs short, 2026-10-07 08:07)
-  mem.set('orchardPlan', { demand: demandTrees, short: Object.fromEntries(Object.entries(tot.raw).filter(([r, n]) => n > 0 && /^(log|[a-z_]+_log)$/.test(r))) })
+  mem.set('orchardPlan', { demand: demandTrees, short: Object.fromEntries(Object.entries(tot.raw).filter(([r, n]) => n > 0 && /^(log|[a-z_]+_log)$/.test(r))), cane: tot.raw.sugar_cane || 0, cactus: tot.raw.cactus > 0 || cactusfarm.sums(bot).have > 0 ? (tot.raw.cactus || 0) + Math.min(cactusfarm.sums(bot).have, tot.smelts.filter(s => s.input === 'cactus').reduce((a, s) => a + s.n, 0)) : 0, leather: tot.raw.leather || 0, honey: tot.raw.honeycomb || 0, string: tot.raw.string || 0, stringCells: ((mats.openedBy(bot, st.need, tot.raw, r => r === 'string') || {}).string || {}).cells || 0, iron: tot.raw.raw_iron || 0, deep: Object.keys(tot.raw).filter(r => tot.raw[r] > 0 && ((craft.GATHER[r] || {}).tier || 0) >= 3).length, ...Object.fromEntries(DEEP_ORES.map(r => [r, tot.raw[r] || 0])), deepCells: Object.fromEntries(Object.entries(mats.openedBy(bot, st.need, tot.raw, r => DEEP_ORES.includes(r))).map(([r, h]) => [r, h.cells])) })
+  if (tot.raw.string > 0) await mining.lookForWebs(bot)
   demandWool = tot.raw.white_wool || 0 // (the sheep's white: every coloured wool is dyed from it - materials PREFER)
   if (tot.unknown.length) log('dir', `no route known for ${tot.unknown.join(', ')} - gathering them as they are`)
   // furnaces for the volume, counted around HOME (counted around the bot at the site it found too few and
@@ -1933,6 +2706,8 @@ async function processAtHome (stop = dayStop) {
     const n = Math.min(s.n, stock(s.input) - (s.output === waitOn ? 0 : (win.top[s.input] || 0)) - keepBack, 64 * Math.max(1, smelt.homeFurnaces(bot).length))
     if (n < 1) continue
     const k = await loadSmelt(s.input, n, stop)
+    // (THE FARM'S SUM GOES WITH THE LOAD: the plan's cactus counts what was to hand, and the furnace has it now. Left as it was, 59 gone to the furnaces were still "short" and the 18 over were planted again, 2026-12-24 13:33)
+    if (k && s.input === 'cactus') mem.update(m => { if (m.orchardPlan && m.orchardPlan.cactus > 0) m.orchardPlan.cactus = Math.max(0, m.orchardPlan.cactus - k) })
     if (k) log('dir', `smelting ${k} ${s.input} -> ${s.output} (${s.n} more ${s.output} wanted for the ${st.name})`)
   }
   // the crafts that feed a furnace (stone -> stone bricks, to crack) are the queue's, the whole build's - after it
@@ -1941,10 +2716,24 @@ async function processAtHome (stop = dayStop) {
   if (feed.length) { await mats.makeCrafts(bot, feed, { keep: withGearKeep(win.top), shouldStop: stop }); tot = mats.planFor(bot, st.need) }
   // the window's crafts, ingredients first (planks before stairs, bricks before brick stairs)
   phase('home: window crafts')
+  for (const s of mats.spareWood(tot, stock)) {
+    if (stop()) break
+    if (inv.count(bot, s.name) < s.n) await base.withdraw(bot, s.name, s.n - inv.count(bot, s.name)).catch(() => 0)
+    const had = inv.count(bot, s.planks)
+    await craft.plankUp(bot, s.name, s.n)
+    log('dir', `${s.n} ${s.name} no cell wants -> ${inv.count(bot, s.planks) - had} ${s.planks} (its logs are short)`)
+  }
   const win2 = mats.planFor(bot, winNeeds)
   if (win2.crafts.length) {
     const made = await mats.makeCrafts(bot, win2.crafts, { keep: withGearKeep(win2.top), shouldStop: stop })
     if (made) log('dir', `${made} crafts for the next layers (planned ${win2.crafts.map(c => c.crafts + 'x ' + c.item).join(', ')})`)
+  }
+  // (then what the step goes on to above them, out of what those left; audit)
+  if (stop()) return
+  const win3 = mats.planFor(bot, windowNeeds(true))
+  if (win3.crafts.length) {
+    const made = await mats.makeCrafts(bot, win3.crafts, { keep: withGearKeep(win3.top), shouldStop: stop })
+    if (made) log('dir', `${made} crafts for the layers above them (planned ${win3.crafts.map(c => c.crafts + 'x ' + c.item).join(', ')})`)
   }
 }
 
@@ -1959,10 +2748,13 @@ async function castleWork () {
     phase('end')
     const tot = Date.now() - roundPh.t0; const d1 = (build.cachedStatus(bot) || {}).done
     if (tot > 5000) log('dir', `castle round: ${Math.round(tot / 1000)}s, placed ${roundPh.placed != null ? roundPh.placed : d1 != null && d0 != null ? d1 - d0 : '?'} - ${Object.entries(roundPh.acc).filter(([, v]) => v >= 500).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + ' ' + Math.round(v / 1000) + 's').join(', ')}`)
+    if (tot > 5000 && !roundPh.trip && roundPh.placed != null) noteRound((build.cachedStatus(bot) || {}).name, tot / 1000, roundPh.placed) // (a round with a building step in it)
     roundPh = null
   }
 }
 async function castleWorkInner () {
+  // (a round here while a trip is booked - its first leg failed, it cools - takes blocks out: packed again as it leaves; audit 127)
+  { const e = expedition(); if (e && e.left) { e.left = false; mem.set('expedition', e) } }
   const j = build.getJob()
   const st = build.cachedStatus(bot)
   // every block stands: the finishing round (scaffold down, holes filled). No latch - build.needsWork asks the
@@ -1983,7 +2775,7 @@ async function castleWorkInner () {
   // slot, the filler's withdraw failed "inventory full", and the cells over a drop at the site went unplaced for want
   // of a block to stand on (2026-09-27) - and each withdraw into a full pack was still a walk to a chest
   await build.ensureScaffold(bot, build.SCAFFOLD_WANT, { shouldStop: dayStop })
-  { const lowY = {}; const rdy = {}; await withdrawWindow(build.nextNeeds(bot, WINDOW_LAYERS, lowY, rdy), lowY, rdy) } // (one pass: the needs, each one's lowest layer, and what can go in now)
+  { const lowY = {}; const rdy = {}; const prs = []; await withdrawWindow(build.nextNeeds(bot, WINDOW_LAYERS, lowY, rdy, prs, { work: true }), lowY, rdy, prs) } // (one pass: the needs, each one's lowest layer, and what can go in now)
   // what does the next stretch of building need?
   const lowest = j.cells.filter(c => build.cellDone(bot, c) !== true)
   const minY = Math.min(...lowest.map(c => c.y))
@@ -2007,14 +2799,15 @@ async function castleWorkInner () {
     const today = day.dayNo(bot); const sk = p => p.x + ',' + p.y + ',' + p.z
     // (and the rest GROWS: its count kept across days - two misses rest a day, then 2, 4, up to 8: one stone brick no walk got
     //  to "would not come up: no way within reach (timeout)" every round, 20-30s of each, 2026-10-06)
-    const strays = (await build.strayBuildBlocks(bot)).filter(p => { const m = strayMiss.get(sk(p)); return !m || m.n < 2 || today - m.day >= Math.min(8, Math.pow(2, m.n - 2)) })
+    // (`site`: a miss of the builder's own walk. One without it is the old look-at walk's, 51 of them on a stray with 17 clear stands round it - no verdict to rest on for
+    //  eight days; audit)
+    const strays = (await build.strayBuildBlocks(bot)).filter(p => { const m = strayMiss.get(sk(p)); return !m || !m.site || m.n < 2 || today - m.day >= Math.min(8, Math.pow(2, m.n - 2)) })
     if (strays.length) {
       let n = 0
       // (THE WALK SEARCH FIRST, as the clearing's: a stray with no stand the search reaches within a player's reach is a miss
       //  with no walk - the dig's own look-at walk ran its 20s out at two spruce planks in the castle every round, 127s of the
-      //  evening's rounds, 2026-10-06. The search no answer (capped, from home): the dig's walk as before)
-      const noStand = async s => { if (act.reach(bot, new Vec3(s.x, s.y, s.z), 4.3)) return false; await build.walkReach(bot).catch(() => null); return build.reachStandFor(bot, s) === false }
-      for (const s of strays.slice(0, 30)) { if (dayStop()) break; const ns = await noStand(s); if (!ns && await act.dig(bot, s, { force: true, allowZones: ['build', 'base'], timeoutMs: 30000 })) { n++; strayMiss.delete(sk(s)) } else { log('dir', `stray ${s.name || 'block'} at ${sk(s)} would not come up: ${ns ? 'no stand the walk search reaches - no walk' : act.lastDigWhy() || 'unknown'}`); const m = strayMiss.get(sk(s)); strayMiss.set(sk(s), { n: (m ? m.n : 0) + 1, day: today }) } }
+      //  evening's rounds, 2026-10-06. And the builder's walk to it, never the dig's own: build.takeStray)
+      for (const s of strays.slice(0, 30)) { if (dayStop()) break; const r = await build.takeStray(bot, s, dayStop); if (r.ok) { n++; strayMiss.delete(sk(s)) } else { log('dir', `stray ${s.name || 'block'} at ${sk(s)} would not come up: ${r.why}`); if (r.miss) { const m = strayMiss.get(sk(s)); strayMiss.set(sk(s), { n: (m && m.site ? m.n : 0) + 1, day: today, site: true }) } else break } } // (no miss: a stop, no way onto the site, no answer of the search - the next stray's walk is the same one)
       await act.collectDrops(bot, { radius: 8, maxMs: 5000 })
       log('dir', `took up ${n} of ${strays.length} build blocks standing where no cell wants them (${strays.slice(0, 6).map(s => s.name + '@' + s.x + ',' + s.y + ',' + s.z).join(' ')})`)
       if (n) return true
@@ -2043,22 +2836,26 @@ async function castleWorkInner () {
     //  its clay among them, less the coal and charcoal held and in the furnaces. One number, not a hand count; audit)
     const noFuel = (win0.raw.fuel || 0) > 0
     const raw0 = (noFuel && chain0.includes('fuel') ? 'fuel' : null) || chain0.find(r => r !== 'fuel' && win0.raw[r] > 0) || chain0.find(r => win0.raw[r] > 0)
-    const fits = r => r !== 'clay_ball' && r !== 'sand' ? tripFitsDay(r) : (r === 'sand' ? !clay.exhausted('sand') && clay.tripFits(bot, 'sand') : !clay.exhausted() && clay.tripFits(bot))
+    const fits = r => r !== 'clay_ball' && r !== 'sand' ? tripFitsDay(r) && !(forage.pastDaySearch(r) && !forage.gardenOpen(bot, r)) /* (the round's own rule, below: booked as the expedition instead; audit 348) */ : (r === 'sand' ? !clay.exhausted('sand') && clay.tripFits(bot, 'sand') : !clay.exhausted() && clay.tripFits(bot))
     if (raw0 && fits(raw0)) {
       log('dir', `the build waits on ${want} - ${win0.raw[raw0]} ${raw0} first, while the day is young`)
       // (a packful - see the round's gather below: the whole build's shortfall, from the cached castle status)
       let whole = 0; try { const cs = build.cachedStatus(bot); whole = cs ? (mats.planFor(bot, cs.need).raw[raw0] || 0) : 0 } catch {}
       mem.set('buildWaiting', null)
+      const out0 = !!expedition()
       const ok0 = await gatherFor(raw0, Math.max(win0.raw[raw0], Math.min(whole, tripRoom())))
+      if (expedition() && !out0) return true // (set out: the round is over, nothing more taken out for the build)
+      if (ok0) await tripHome()
       if (inv.freeSlots(bot) < 8 || ok0) await base.depositHaul(bot, { shouldStop: dayStop })
       if (ok0) return true
-    } else if (raw0 && (!mem.get().farTrip || mem.get().farTrip.longLead) && !expedition() && forage.exhausted(raw0)) { // (the band's wait outranks a plan-ahead booking; audit 69(b))
+    } else if (raw0 && (!mem.get().farTrip || mem.get().farTrip.longLead) && !expedition() && forage.growsFar(raw0)) { // (the band's wait outranks a plan-ahead booking; audit 69(b))
       // (A PLANT'S LAND FIRST THING TOMORROW: searched out round home, a plant's country (forage.landLead) is a day's walk
       //  there and back - it fits the day only from its first minute or so, and the morning's harvest and farm took that:
       //  the meadow 600b off for the allium that holds the castle's way to 394 cells was never once in reach of a round,
       //  2026-11-15 10:54. Booked as the far trip, it goes before the day's chores, as the far log trips do)
-      const L = forage.landLead(raw0)
-      if (L) { mem.set('farTrip', { raw: raw0, land: L, kind: 'land', n: win0.raw[raw0], day: day.dayNo(bot) }); log('dir', `the build waits on ${want} - ${raw0} grows in the ${L.biome} ${Math.round(L.d)}b off: ${L.overnight ? 'past a day\'s walk there and back - an expedition, setting out while the day lasts' : 'too far for what is left of today - first thing tomorrow'}`) }
+      // (into country not seen for the band's own wait: as many as the searches round home, past them only when it pays - each is days without a block; audit)
+      const L0 = forage.landOrLead(bot, raw0); const L = L0 && L0.lead && forage.farTrips(raw0) >= forage.SEARCH_TRIPS && !leadPays(raw0, L0, (mats.planFor(bot, (build.cachedStatus(bot) || {}).need || {}) || {}).raw || {}) ? null : L0
+      if (L) { mem.set('farTrip', { raw: raw0, land: L, kind: 'land', n: win0.raw[raw0], day: day.dayNo(bot) }); log('dir', `the build waits on ${want} - ${raw0} ${L.lead ? 'grows in no land seen yet, the way to look is by' : 'grows in'} the ${L.biome} ${Math.round(L.d)}b off: ${L.overnight ? 'past a day\'s walk there and back - an expedition, setting out while the day lasts' : 'too far for what is left of today - first thing tomorrow'}`) }
     }
   }
   // LONG-LEAD SUPPLY, PLANNED AHEAD: a plant of the whole build searched out round home grows only in its own land, a dawn's
@@ -2069,41 +2866,62 @@ async function castleWorkInner () {
     mem.set('longLeadDay', day.dayNo(bot))
     let short = {}; const t0 = Date.now(); let kinds = 0; try { const cs = build.cachedStatus(bot); kinds = cs ? Object.keys(cs.need || {}).length : 0; short = cs ? (mats.planFor(bot, cs.need).raw || {}) : {} } catch {}
     log('dir', `long-lead plan: ${Date.now() - t0}ms (${kinds} kinds)`) // (timed once a day: over ~150ms it is a lag line - read only the plants then; audit 69(a))
-    const far = Object.entries(short).filter(([r, v]) => v > 0 && forage.exhausted(r)).map(([r, v]) => ({ r, v, L: forage.landLead(r) })).filter(o => o.L).sort((a, b) => a.L.d - b.L.d || b.v - a.v)
-    if (far.length) { const o = far[0]; mem.set('farTrip', { raw: o.r, land: o.L, kind: 'land', n: o.v, day: day.dayNo(bot), longLead: true }); log('dir', `long-lead: ${o.v} ${o.r} for the whole build grow in the ${o.L.biome} ${Math.round(o.L.d)}b off - first thing tomorrow, before its cells hold the band${far.length > 1 ? ` (next: ${far.slice(1, 4).map(q => q.r).join(', ')})` : ''}`) }
+    const far = Object.entries(short).filter(([r, v]) => v > 0 && forage.growsFar(r)).map(([r, v]) => ({ r, v, L: forage.landOrLead(bot, r) })).filter(o => o.L && (!o.L.overnight || (o.per = leadPays(o.r, o.L, short)))).sort((a, b) => !!a.L.lead - !!b.L.lead || (a.per || 0) - (b.per || 0) || a.L.d - b.L.d || b.v - a.v)
+    if (far.length) { const o = far[0]; mem.set('farTrip', { raw: o.r, land: o.L, kind: 'land', n: o.v, day: day.dayNo(bot), longLead: true, dry: buildDry(st.name) }); log('dir', `long-lead: ${o.v} ${o.r} for the whole build ${o.L.lead ? 'grow in no land seen yet - the way to look is by' : 'grow in'} the ${o.L.biome} ${Math.round(o.L.d)}b off - ${o.L.overnight ? 'an expedition, setting out as soon as it is packed and the day allows' : 'first thing tomorrow'}, before its cells hold the band${far.length > 1 ? ` (next: ${far.slice(1, 4).map(q => q.r).join(', ')})` : ''}`)
+      // (AN EXPEDITION, AND NOTHING LEFT TO PLACE: the round ends here and the next choice packs it. The round went on to a look for tulips instead, two minutes and more of the day it was to
+      //  set out in, 2026-12-23 23:19. Once: a trip on the books is not booked again, and one that cannot go leaves the next round to its errands)
+      if (o.L.overnight && buildDry(st.name) && world.ticksUntilNight(bot) > 2400) return true
+    }
   }
   // the same window the builder works in (it builds past a missing material, so the bricks for those layers
   // must come out of the chest too - with glass short, nothing was withdrawn and nothing built)
   phase('window')
-  const nextLow = {}; const nextRdy = {}; const next = build.nextNeeds(bot, WINDOW_LAYERS, nextLow, nextRdy)
+  const nextLow = {}; const nextRdy = {}; const nextPairs = []; const next = build.nextNeeds(bot, WINDOW_LAYERS, nextLow, nextRdy, nextPairs, { work: true })
+  const near = windowNeeds() // (the next layers alone: what is short, for the mine and the trips)
   // withdraw what we have for it (anything that stands in: birch stairs for jungle stairs)
   await build.ensureScaffold(bot, build.SCAFFOLD_WANT, { shouldStop: dayStop })
-  await withdrawWindow(next, nextLow, nextRdy)
+  await withdrawWindow(next, nextLow, nextRdy, nextPairs)
   let carrying = 0
   for (const name of Object.keys(next)) carrying += countOf(name)
   let blockedOn = null
+  let stepPlaced = 0
+  let bandStock = null // (the band's anchor's item, in stock, when the castle's way holds on another: below)
   let detachedOn = null // (the step's missing item that holds no band - none in stock, its holes kept open: the steer below)
   // (starved of stone: straight to the mine, not a build step over the few cells in hand - eight minutes placed one
   //  block 58 away while the next layers were 1900 cobblestone short, and the mine got the last three, 2026-09-27)
-  const winShort = mats.planFor(bot, next).raw.cobblestone || 0
+  const winShort = mats.planFor(bot, near).raw.cobblestone || 0
   // (only when there is little to place: with 256 stone bricks, 192 planks and the stairs in hand for the spawn hub, two
   //  whole days went to coal and cobble for the layers after them, 0 placed - 523s and 412s rounds, 2026-10-03. What is in
   //  hand goes in first; the step's own wait then steers the gathering)
+  // (none in the chests either that could go in now: a withdraw cut short carries nothing too; audit)
+  if (!carrying && !dayStop() && !Object.keys(next).some(n => nextRdy[n] >= 1 && base.bankCount(n) > 0) && !buildCooking() && setDry(st.name, true) && world.ticksUntilNight(bot) > 2400) return true
   if (winShort > 512 && countOf('cobblestone') < 64 && carrying < 64) { log('dir', `${winShort} cobblestone short with ${countOf('cobblestone')} in hand and ${carrying} blocks for the next layers - mining first`); carrying = 0 }
-  if (carrying > 0) {
+  let slow = carrying > 0 ? slowSinceLast(st.name) : null // (the trip worth more than the step's pace: slowerThanATrip)
+  if (carrying > 0 && !slow) {
+    // (a pickaxe with a job's work left in it: a table may not stand in the castle, so one worn out in there is not replaced
+    //  till the step is over - three minutes of andesite dug bare-handed, 7.5s each and nothing dropped, 2026-12-22 21:23)
+    await craft.keepTool(bot, 'pickaxe', { minUses: inv.jobUsesOf('pickaxe'), shouldStop: dayStop }).catch(() => false)
     phase('build step')
-    const r = await build.buildStep(bot, { shouldStop: dayStop, maxMs: 8 * 60000 })
+    const r = await build.buildStep(bot, { shouldStop: dayStop, leave: () => !!(slow || (slow = slowerThanATrip())), maxMs: 8 * 60000 })
+    { const s = build.closingPace(); mem.set('buildPace', s && !slow ? { s: Math.round(s * 10) / 10, job: st.name } : null) }
+    if (slow) log('dir', `the step is down to a block every ${slow.pace.toFixed(1)}s - a trip for ${slow.units} ${slow.raw} (~${slow.secs}s) opens ${slow.cells} cells, ${slow.per.toFixed(1)}s each with the placing: that first`)
     phase('after step')
     if (roundPh) roundPh.placed = (roundPh.placed || 0) + (r.placed || 0) // (the step's own count: the cached status lags)
     log('dir', `build step: placed ${r.placed}${r.blockedOn ? (r.blockedHolds ? ', waiting on ' + r.blockedOn : `, ${r.blockedOn} missing (detached - holding nothing)`) : ''}`) // (a wait nobody is in is not named as one: "waiting on oak_trapdoor" for two hours held nothing, 2026-09-29; audit)
     blockedOn = r.blockedHolds ? r.blockedOn : null // (what the round steers by: only what holds the band)
+    bandStock = r.inStock || null
     detachedOn = !r.blockedHolds && r.blockedOn && !build.infillItem(r.blockedOn) ? r.blockedOn : null
     // (infill - glass, bars, lanterns - waited on while the structure still rises is no morning's errand: the sand
     //  for 50 windows took every morning's best hours while 30k blocks of wall could go up; it comes last)
     // (and only an item that holds the band: one with none in stock is named when nothing else is missing, and its trip
     //  first thing in the day - 31 fuel for one coal block - was the day's building time, 2026-09-28)
     mem.set('buildWaiting', r.blockedOn && r.blockedHolds && !build.infillItem(r.blockedOn) ? r.blockedOn : null)
-    if (r.placed > 0 && !blockedOn) return true
+    stepPlaced = r.placed || 0
+    if (stepPlaced) setDry(st.name, false)
+    // (NOT WHILE THE BAND WAITS ON ONE THING: that has its own trip, booked by its own rule, and opens the rest - four of the five such steps on record waited on a water bucket or
+    //  an allium, 935 cells still to go; audit. Just run dry with the day still long: home, and the trip of days is asked about before one more small errand)
+    else if (r.dry && !r.blockedHolds && !dayStop() && !buildCooking() && setDry(st.name, true) && world.ticksUntilNight(bot) > 2400) return true
+    if (r.placed > 0 && !blockedOn && !slow) return true
     // every cell still missing has failed, with the blocks in hand: our own scaffold may be what is in the way. Two
     // wall torches in a room whose floor was full of scaffold (a 1-high gap left under the ceiling, nowhere to stand)
     // waited on a teardown that waited on them - 718/720 for good (2026-09-24). Take the scaffold down now.
@@ -2116,7 +2934,7 @@ async function castleWorkInner () {
   // gather ONE raw material. The window's own shortfall first (the one the builder is blocked on at its head);
   // a supplied window - or one only waiting on the furnaces - spends the daylight on the long pole of the whole
   // build (clay, for a brick build: its trips start as soon as nothing nearer blocks the builder)
-  const win = mats.planFor(bot, next)
+  const win = mats.planFor(bot, near)
   const tot = mats.planFor(bot, build.cachedStatus(bot).need)
   // (infill - glass - named as the wait never steers the gathering while the structure's own blocks are short: with no
   //  cobblestone left at all the builder "waited on glass" and every trip went looking for sand, 2026-09-27)
@@ -2133,24 +2951,35 @@ async function castleWorkInner () {
   if (!blockedRaw && detachedOn && detachedOn !== steer) {
     let chainD = []; try { chainD = Object.keys(mats.getPlanner(bot).plan({ [detachedOn]: 1 }).raw) } catch {}
     const r0 = chainD.find(r => r !== 'fuel' && (win.raw[r] || 0) > 0) || chainD.find(r => r !== 'fuel' && (tot.raw[r] || 0) > 0)
-    if (r0) { blockedRaw = r0; win.raw[r0] = Math.max(win.raw[r0] || 0, Math.min(tot.raw[r0] || 0, 64)); log('dir', `the step's missing ${detachedOn} (none in stock, its cells kept open) is made of ${chainD.join(', ')} - ${r0} short ${tot.raw[r0] || win.raw[r0]} in the whole build: the window's raw`) }
+    // (RANKED WITH THE REST, not put before them: it holds nothing, and the first one missing named the trip - green carpet, so cactus, no land of it ever seen: a morning
+    //  on foot round home for it with 13 redstone under 42 cells and the iron pickaxe just made, 2026-12-24 05:31)
+    if (r0) { win.raw[r0] = Math.max(win.raw[r0] || 0, Math.min(tot.raw[r0] || 0, 64)); log('dir', `the step's missing ${detachedOn} (none in stock, its cells kept open) is made of ${chainD.join(', ')} - ${r0} short ${tot.raw[r0] || win.raw[r0]} in the whole build: the window's raw`) }
   }
   // (the builder waits on an item whose raw the next layers' shortfall does not hold: said, with both sides - the band
   //  waited on oak_trapdoor for two hours while the rounds gathered leather and wool, 2026-09-29)
   if (steer && !blockedRaw && steerSaid !== steer) { steerSaid = steer; log('dir', `the builder waits on ${steer} (made from ${chain.join(', ') || 'nothing raw'}; ${base.bankCount(steer)} in the chests) - none of it is short, so no trip for it; the next layers are short of: ${Object.keys(win.raw).map(r => win.raw[r] + ' ' + r).join(', ') || 'nothing'}`) } // (said as it is: "its raw ... but the shortfall has none" read as a contradiction - the recipe's raw, covered by stock)
   // (the item the band waits on lies in the chests: out with it and back to the build - not a trip for the next thing on
   //  the list. 63 dirt banked while the round went for gravel, 208s, into someone else's place, 2026-10-03)
-  if (steer && !blockedRaw && base.bankCount(steer) > 0) {
+  if (steer && !blockedRaw && !slow && base.bankCount(steer) > 0) {
     { const yl = it => nextLow[it] != null ? nextLow[it] : Infinity; await roomForBand(countOf(steer) === 0 ? [steer] : [], [steer], next, yl, 2) } // (a slot for it first: roomForBand) (its put-back set: nothing withdraws after it here)
     const n = Math.min(base.bankCount(steer), Math.max(16, (next[steer] || 0) - inv.count(bot, steer)))
     const got = await base.withdraw(bot, steer, n).catch(() => 0)
     log('dir', `the builder waits on ${steer} - ${got} taken out of the chests, back to the build`)
     if (got > 0) return true
   }
+  // (NOR A TRIP WHILE THE CHESTS CAN MAKE ONE: the next round's home jobs make what the stock affords. The band waited on a bookshelf,
+  //  the layers' books two leather short, and the round went for leather - with the four leather, two books and the planks of two
+  //  shelves in the chests; the evening's crafts made them four minutes later, 2026-12-23 07:18. Only after a step that placed: a craft
+  //  that does not come off is no round after round; audit)
+  if (steer && !slow && stepPlaced > 0 && countOf(steer) === 0 && !(base.bankCount(steer) > 0)) {
+    const one = mats.planFor(bot, { [steer]: 1 })
+    if (!Object.keys(one.raw).length && !one.smelts.length && !one.unknown.length) { log('dir', `the builder waits on ${steer} - the stock makes one: home to craft it, no trip`); return true }
+  }
   // a trip needs a working day ahead of it: close to dusk only what is gathered round home (a walk to the mine
   // face that arrived as dusk fell was a minute and a half for nothing; a clay bank is further still)
   const nearDusk = world.ticksUntilNight(bot) < 2400
   const feasible = r => {
+    if (r === 'cactus' && cactusfarm.grows(bot)) return false // (it grows by home: cactusfarm.js)
     if (!mats.hasRoute(r)) return false // (no skill for it yet: its cells wait, never a trip)
     // (A WOOD THE ORCHARD IS GROWING ENOUGH OF waits for it - unless the band is held on it now: a wild spruce trip explored
     //  out to 192 blocks for 10 logs while the orchard's growing squares covered the last 74 of the castle's spruce,
@@ -2160,24 +2989,49 @@ async function castleWorkInner () {
       const coming = orchard.expectedLogs(bot, r)
       if (need > 0 && coming >= need) { if (orchardWaitSaid.get(r) !== day.dayNo(bot)) { orchardWaitSaid.set(r, day.dayNo(bot)); log('dir', `${r}: the orchard is growing ~${coming} of the ${need} still short - no wild trip for it while the band is not held on it`) } return false }
     }
+    // (LEATHER THE PEN'S HERD IS GROWING, as a wood of the orchard - and on the band's own wait too: a wild cow is one hide, and none
+    //  is left round home. Two leather short for a bookshelf, the round looked for cows three minutes, half of it inside the castle,
+    //  2026-12-23 07:14. The herd's visits are decide's own)
+    if (r === 'leather' && herdGrows()) { if (orchardWaitSaid.get(r) !== day.dayNo(bot)) { orchardWaitSaid.set(r, day.dayNo(bot)); log('dir', `leather: the pen's herd is growing the ${tot.raw[r] || win.raw[r] || 0} still short - no hunt for wild cows`) } return false }
     // (put off for today - gatherFor refuses it at once: picked anyway, the spruce put off for food took the pick every
     //  round and the dark oak 245b off never got one, 2026-10-04)
-    { const put = notToday.get(r); if (put && !(day.dayNo(bot) > put.day)) return false }
+    { const put = notToday.get(r); if (put && !(day.dayNo(bot) > put.day) && !forage.gardenOpen(bot, r)) return false } // (the hold is the wild's: the garden may still grow it)
+    // (STRING WAITS FOR THE NIGHT while webs are known at a level of the mine: the same trip in the hours nothing is built. By day it was walked 170b out and
+    //  called home by the evening before the first web, +0 - a game day with two blocks placed, 2026-12-23 11:36-11:44)
+    // (only a night that can go for them - webNight's armour and sword; without either it was neither by night nor by day; audit)
+    if (r === 'string' && mining.websDue() > 0 && !held('nightMine') && inv.armorPoints(bot) >= 10 && !!inv.bestWeapon(bot)) { if (orchardWaitSaid.get(r) !== day.dayNo(bot)) { orchardWaitSaid.set(r, day.dayNo(bot)); log('dir', `string: ${mining.websDue()} cobwebs known by the mine - the night's work, no trip for it by day`) } return false }
+    if (r === 'string' && mining.websNone()) return false // (picked every round and refused in the same second, the rest of the list never got a turn: half a day of tidying, 2026-12-24 06:30)
+    // (NONE OF ITS LAND EVER SEEN, and all the country round home has been: no search of a day finds it - the expedition's, by the country not seen yet. Two blue orchids of a swamp
+    //  took the first hours of two days looking 160b round home, 2026-12-24)
+    if (forage.pastDaySearch(r) && !forage.gardenOpen(bot, r)) return false
+    if (r === 'ink_sac' && !clay.squidSpots(bot).length) return false // (none ever seen in reach: noted as they come into view, no search for them)
     if (r === 'clay_ball') return !clay.exhausted() && clay.tripFits(bot)
     if (r === 'sand') return !clay.exhausted('sand') && clay.tripFits(bot, 'sand')
     return tripFitsDay(r)
+  }
+  // (LEFT FOR A TRIP WORTH MORE THAN THE PACE: that raw - after the band's own wait, when that has a trip now. By feasible, the pick's
+  //  own word: a wait put off for today passed the day's fit alone, and the round went back to the same slow step; no trip after
+  //  all - not again today for the pace; audit)
+  if (slow && !(blockedRaw && feasible(blockedRaw))) { if (feasible(slow.raw)) { blockedRaw = slow.raw; win.raw[slow.raw] = Math.max(win.raw[slow.raw] || 0, slow.units) } else slowTrip.set(slow.raw, day.dayNo(bot)) }
+  // (THE WAY'S ITEM HAS NO TRIP NOW, AND THE BAND'S OWN WAITS IN THE CHESTS: out with it and back to the build, as above - not a
+  //  walk for the next thing on the list; the way's trip stays booked in buildWaiting; audit 126)
+  if (bandStock && base.bankCount(bandStock) > 0 && !(blockedRaw && feasible(blockedRaw))) {
+    { const yl = it => nextLow[it] != null ? nextLow[it] : Infinity; await roomForBand(countOf(bandStock) === 0 ? [bandStock] : [], [bandStock], next, yl, 2) }
+    const got = await base.withdraw(bot, bandStock, Math.min(base.bankCount(bandStock), Math.max(16, (next[bandStock] || 0) - inv.count(bot, bandStock)))).catch(() => 0)
+    log('dir', `the builder waits on ${blockedOn}, no trip for it now - ${got} ${bandStock} the band waits on taken out of the chests, back to the build`)
+    if (got > 0) return true
   }
   // an input already in the chest that only lacks fuel (66 clay balls "waiting in the chest" while the bot went
   // for more clay, 2026-09-23): the fire is the bottleneck, not the input
   // (only when what the builder waits on is smelted - or it waits on nothing: blocked on plain cobblestone, "fuel
   //  first" sent every day to cut logs for charcoal while the walls stood still for want of stone, 2026-09-26)
-  const fuelBound = (!blockedOn || chain.includes('fuel')) && (win.raw.fuel || tot.raw.fuel || 0) > 0 && win.smelts.concat(tot.smelts).some(sm => sm.input && sm.input !== '#log' && mats.stock(bot, sm.input) > 0)
+  const fuelBound = !(slow && blockedRaw === slow.raw) && (!blockedOn || /* (left for that raw, not for coal; audit) */ chain.includes('fuel')) && (win.raw.fuel || tot.raw.fuel || 0) > 0 && win.smelts.concat(tot.smelts).some(sm => sm.input && sm.input !== '#log' && mats.stock(bot, sm.input) > 0)
   // (the cost of ONE cell for each item of the next layers not covered by stock, per raw the cheapest: pickRaw's order after
   //  the band's own bottleneck - cheapest cells first, the bookshelves' long chain last; a plan an item, yielded between)
   // (priced by the RECIPE, never the pantry: planned against the stock, a raw the chest half covers - 10 of 47 cobblestone -
   //  priced nothing and sorted LAST, behind the chains with nothing banked; audit. A cell's cost is the job's constant:
   //  memoized an item)
-  const perCell = {}
+  const perCell = {}; const opened = build.cellsOpened(bot)
   { const pl = mats.getPlanner(bot); if (pl !== cellCostPlanner) { cellCost.clear(); cellCostPlanner = pl } }
   for (const item of Object.keys(next)) {
     let m = cellCost.get(item)
@@ -2187,14 +3041,27 @@ async function castleWorkInner () {
       m = { raws: raws.map(([k]) => k), c: raws.reduce((a, [k, v]) => a + v * mats.rawCost(k), 0) }
       cellCost.set(item, m)
     }
-    for (const k of m.raws) perCell[k] = Math.min(perCell[k] != null ? perCell[k] : Infinity, m.c)
+    // (by what it opens, not by its own cells alone: build.cellsOpened)
+    for (const k of m.raws) perCell[k] = Math.min(perCell[k] != null ? perCell[k] : Infinity, m.c / Math.max(1, opened[item] || 1))
   }
-  const pick = mats.pickRaw(fuelBound && !win.raw.fuel ? Object.assign({ fuel: tot.raw.fuel }, win.raw) : win.raw, tot.raw, { blockedRaw: fuelBound ? 'fuel' : blockedRaw, feasible, perCell })
+  // (WHAT IS FORAGED AND NOBODY HAS SEEN ANYWHERE comes after everything with a place to go to: its trip reads as a short search round home, so it fits every hour, and dead bushes
+  //  and cactus went before what the mine or a known spot has; audit)
+  const blind = r => /^(plant|shears|dig)$/.test((forage.spec(r) || {}).kind) && r !== 'compostable' && !tripWay(r).src && !forage.gardenOpen(bot, r)
+  // (one that came empty today is asked only when nothing else fits - the look-ahead's raws before it too: pickRaw takes any raw of the window before those; and fuel come empty leaves the band's own wait first; audit 361)
+  const pickOf = (fits, first) => mats.pickRaw(fuelBound && !win.raw.fuel ? Object.assign({ fuel: tot.raw.fuel }, win.raw) : win.raw, tot.raw, { blockedRaw: first, feasible: fits, perCell, blind })
+  const pickFresh = () => pickOf(r => !emptyToday(r) && feasible(r), fuelBound && !emptyToday('fuel') ? 'fuel' : blockedRaw)
+  const pickNow = () => pickFresh() || pickOf(feasible, fuelBound ? 'fuel' : blockedRaw)
+  const pick = pickNow()
   if (!pick) {
-    buildFocus = { at: Date.now(), gathering: null, builderWaitsOn: blockedOn || null, waitingOnFurnaces: win.smelts.map(s => s.n + ' ' + s.output), shortInAll: Object.fromEntries(Object.entries(tot.raw).sort((a, b) => b[1] - a[1]).slice(0, 8)) }
-    const waiting = win.smelts.length ? `the furnaces (${win.smelts.map(s => s.n + ' ' + s.output).join(', ')})` : 'nothing'
+    if (slow) slowTrip.set(slow.raw, day.dayNo(bot))
+    buildFocus = { at: Date.now(), gathering: null, builderWaitsOn: blockedOn || null, waitingOnFurnaces: win.smelts.filter(s => smelt.inFlight(s.output) > 0 || toSmelt(s.input) > 0).map(s => s.n + ' ' + s.output), shortInAll: Object.fromEntries(Object.entries(tot.raw).sort((a, b) => b[1] - a[1]).slice(0, 8)) }
+    // (what a furnace HOLDS, or can be given now: 72 green_dye planned from cactus nobody had was "waiting on the furnaces", a round well done, and begun again at once - 40 rounds in 40s, 2026-12-24 08:19)
+    const burning = win.smelts.filter(s => smelt.inFlight(s.output) > 0 || toSmelt(s.input) > 0)
+    const waiting = burning.length ? `the furnaces (${burning.map(s => s.n + ' ' + s.output).join(', ')})` : 'nothing'
     if (Object.keys(tot.raw).length) log('dir', `nothing to gather now (${Object.keys(tot.raw).map(r => tot.raw[r] + ' ' + r).join(', ')} still short, none fits the hour${clay.exhausted() ? '; no clay in range' : ''}) - waiting on ${waiting}`)
-    return nearDusk ? false : !!win.smelts.length
+    if (!burning.length) noPickDay = day.dayNo(bot) // (a furnace at work brings the next round's blocks: no room for four minutes of teardown)
+    if (!stepPlaced && !burning.length && !Object.keys(tot.raw).length && !dayStop() && standsStill(st.name)) return true
+    return nearDusk ? false : !!burning.length
   }
   // (PROBE, evidence only: the band waited on flower_pot - clay_ball 395 short in the window - and the round picked acacia
   //  leaves with no word why, 2026-11-15 07:04. Said once per waited item and pick: which link of the steer let it go)
@@ -2207,10 +3074,20 @@ async function castleWorkInner () {
   // (a PACKFUL, not the next few layers: gathering the window's want, building it, and going back out for the next
   //  window's was most of the castle's time - 26 of 119 minutes placing, the rest fetching in small trips, 2026-09-28.
   //  The whole build's shortfall, up to the room in the pack; the day's stop still ends the trip in time)
+  const trip = tripBegun(pick.raw); if (roundPh) roundPh.trip = true; mem.set('buildPace', null); roundsAnew() // (what it brings goes in before the next is judged: slowSinceLast)
+  const tripT0 = Date.now()
   const ok = await gatherFor(pick.raw, Math.max(pick.short, Math.min(tot.raw[pick.raw] || 0, tripRoom())))
+  // (a trip cut short looked at nothing: gatherFor's own word for it)
+  if (ok) cameEmpty.delete(pick.raw); else if (!taskCancelled() && !dayStop() && !forage.tripWasCut(pick.raw, tripT0)) cameEmpty.set(pick.raw, day.dayNo(bot))
+  if (slow && !ok) { slowTrip.set(pick.raw, day.dayNo(bot)); slowTrip.set(slow.raw, day.dayNo(bot)) }
+  if (ok) { setDry(st.name, false); await tripHome() }
   if (inv.freeSlots(bot) < 8 || ok) await base.depositHaul(bot, { shouldStop: dayStop })
+  tripEnded(trip)
   // (a round the dusk cut short is no failure: counted as one, the backoff held the next morning's castle round
   //  minutes - "castle did not succeed (4 in a row)" after a step that placed 24, 2026-09-27)
+  // (NOR IS ONE TRIP FOR NOTHING, while another fits the day: the azalea found no place for its tree in the first second of a morning, the castle rested on it, two chores took five minutes of the
+  //  day - and the lava 210 off, whose walk fits only the young day, had been missed by seconds, 2026-12-24 12:22. The next round goes for that; each raw comes empty once a day here, so this ends)
+  if (!ok && !taskCancelled() && !dayStop()) { const nx = pickFresh(); if (nx && nx.raw !== pick.raw) { log('dir', `no ${pick.raw} from that - ${nx.raw} next, while the day holds it`); return true } }
   return ok || (dayStop() && !taskCancelled())
 }
 
@@ -2231,6 +3108,7 @@ function watchNights () { day.dayNo(bot) } // (THE day is read every tick - day.
 // Only fed, whole and armed; home again on a full pack, a searched-out country, a death, or MAX_NIGHTS out.
 const DAWN_TICKS = 12900 // (the most daylight a day holds: ticksUntilNight at sunrise)
 const MAX_NIGHTS = 3
+const LAST_LEG = 6000 // (half a day's walk: the lead that near on the last dawn is still looked at)
 // (three nights and the walk back is days of a working body - and a taiga is thin on animals: a full pack of food out,
 //  and home when it runs low rather than a forage trip 900b from the farm - audit 2026-09-28)
 const FOOD_OUT = 50; const FOOD_BACK = 10
@@ -2247,11 +3125,100 @@ const EXPEDITION_HP = 14 // (out there the walk goes on only this whole: no help
 // (an axe a stack of logs: 535 of spruce wear out four stone axes - cobblestone in the pack, and the kit's table and the
 //  tools rule make the next one out there, never a wooden one of the planks - audit 2026-09-28)
 const COBBLE_OUT = 6
-// (and armour - 8 points - or a shield worn: out for nights on a naked body after the day's deaths is a grave far out; audit)
-function expeditionGuarded () { return inv.armorPoints(bot) >= 8 || !!inv.offhandShield(bot) }
+// (and armour - 8 points: out for nights on a naked body after the day's deaths is a grave far out; audit)
+// (NOT a shield alone: it faces one way - a blast or a bite from any other side lands whole. A shield and no armour set out for the
+//  flower_forest 2591b off and died on night 2 - a lit creeper's blast 16 -> 3 into a river, a drowned there - 162 items
+//  and the trip gone, 2026-11-16 04:15; the iron trips for the armour were already the next task)
+function expeditionGuarded () { return inv.armorPoints(bot) >= 8 }
 // EVERYTHING AN EXPEDITION WAITS ON BUT THE FOOD - one test for startExpedition and decide's packing rule: packed for a trip
 // that waited on armour, the food was hunted for again every time it was eaten below the line, all day (audit)
 function expeditionReadyBarFood () { return bot.health >= 16 && !!inv.bestWeapon(bot) && !!inv.bestTool(bot, 'axe', 1) && expeditionGuarded() }
+// THE PACK FOR AN EXPEDITION, one place: at the asking (the food it can carry is part of the test) and again as it leaves home
+async function packOut (raw, land) {
+  // (NOTHING BUT THE KIT GOES: days out, a death is a grave thousands of blocks off. The trip's pre-deposit runs only on a
+  //  64-item haul, and the build window's blocks stay by the routine rule - the third spruce expedition set out with 3 iron
+  //  blocks (27 iron), dark oak slabs and planks, gravel, seeds; the second died to a witch with 130 items. Tools, armour,
+  //  food, the boat, torches and the scaffold's footing stay - base.keepCount and SCAFFOLD_WANT, 2026-10-04)
+  if ((mem.get().chests || []).length) {
+    const fill = {}; let need = build.SCAFFOLD_WANT
+    for (const [n, c] of Object.entries(inv.counts(bot)).filter(([n]) => build.FILLER_ITEMS.test(n)).sort((a, b) => b[1] - a[1])) { const t = Math.min(c, need); if (t > 0) { fill[n] = t; need -= t } }
+    await base.depositAll(bot, { keep: (b, i) => Math.max(base.keepCount(b, i), fill[i.name] || 0, i.name === 'shears' ? 1 : 0) }).catch(() => false) // (the shears packed at the asking stay for the leaving; audit)
+  }
+  for (const name of inv.GOOD_FOOD) {
+    if (inv.foodPoints(bot) >= foodOut({ land })) break
+    if (base.bankCount(name) > 0) await base.withdraw(bot, name, Math.min(16, base.bankCount(name))).catch(() => 0)
+  }
+  if (inv.count(bot, 'cobblestone') < COBBLE_OUT) await base.withdraw(bot, 'cobblestone', COBBLE_OUT - inv.count(bot, 'cobblestone')).catch(() => 0)
+  if (land) await forage.packMeals(bot, raw).catch(() => {}) // (a flower's land: the meal for its own grass - forage.landTrip's garden)
+  // (shears along when the build is short of what only they take - waysideSpec: from the chests, or of two ingots that are there; never a trip for them)
+  try {
+    const raws = mats.planFor(bot, (build.cachedStatus(bot) || {}).need || {}).raw || {}
+    const asks = Object.keys(raws).some(r => { const s = raws[r] > 0 && forage.spec(r); return !!s && s.kind === 'shears' && !s.leaves && s.drops === r })
+    if (asks || raw === 'honeycomb') await forage.ensureShears(bot, { held: true })
+    if (raw === 'honeycomb') await craft.ensure(bot, 'campfire', 1).catch(() => false) // (the smoke for the nest: out there its wood and coal are a search of their own)
+  } catch (e) { log('dir', 'the shears for the way were not packed: ' + e.message) }
+  await campBed().catch(e => log('dir', 'the camp bed threw: ' + e.message))
+}
+// The night in the bed i carry: laid, slept in, taken along (sleepHere)
+async function campNight (before) {
+  // (SHELTER FIRST: a hole, its lid, and the bed laid from inside it - shelter's pitNight)
+  if (!move.insideHut(world.feetPos(bot))) { const ok = await shelter.bunker(bot, { shouldStop: () => taskCancelled(), camp: true }); if (ok !== null) return ok }
+  if (!await shelter.placeBed(bot, world.feetPos(bot))) return false
+  const placed = mem.get().bed
+  let ok = await shelter.sleepInBed(bot, { shouldStop: () => taskCancelled() })
+  // (SLEPT = IT IS DAY: a minute of "monsters nearby" came back as slept, and so did a sleeper hit awake - the bed was taken up and
+  //  laid again the whole night in the open, the bunker never asked. The clock's packet is a second behind; audit)
+  for (let i = 0; i < 8 && ok && !world.isDay(bot); i++) await move.sleep(250)
+  if (ok && !world.isDay(bot)) { ok = false; log('dir', 'no sleep to be had in the bed i carry - taking it up') }
+  // (NO SLEEP, NO NIGHT IN THE OPEN: a hole here and now, the bed left lying till the morning - it is three wool)
+  if (!ok && placed && !taskCancelled() && bot.health > 0 && !world.isDay(bot) && world.dist2(bot.entity.position, placed) < 128) {
+    ok = await shelter.bunker(bot, { shouldStop: () => taskCancelled() })
+    if (ok && world.isDay(bot) && world.dist3(bot.entity.position, placed) > 3) await move.goTo(bot, new goals.GoalNear(placed.x, placed.y, placed.z, 2), { timeoutMs: 60000, label: 'to my bed', shouldStop: () => taskCancelled() })
+  }
+  // (dead and somewhere else, or never back at it: nothing to take up here)
+  if (placed && world.dist3(bot.entity.position, placed) > 6) { mem.set('bed', before || null); return ok }
+  // morning: take the bed along unless this spot is home
+  const home = mem.get().home
+  if (placed && (!home || world.dist2(placed, home) > 12 || hut.collidesWithBuild(bot))) {
+    await act.dig(bot, placed, { force: true, allowZones: ['base', 'build'] })
+    await act.collectDrops(bot, { radius: 5, maxMs: 5000 })
+    // the bed's drop, walked to until it is in the pack: one dug in the mine at y16 was left lying there and the next
+    // day went to a 20-minute sheep hunt for a new one (2026-09-24)
+    for (let i = 0; i < 3 && !shelter.hasBedItem(bot); i++) {
+      const drop = Object.values(bot.entities).find(e => { if (!e || e.name !== 'item' || !e.position || world.dist3(e.position, placed) > 8) return false; try { const it = e.getDroppedItem(); return it && /_bed$/.test(it.name) } catch { return false } })
+      if (!drop) break
+      await move.goTo(bot, new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.5), { timeoutMs: 15000, label: 'to my bed' })
+      await act.collectDrops(bot, { radius: 4, maxMs: 4000 })
+    }
+    if (!shelter.hasBedItem(bot)) log('dir', `took the bed down at ${move.fmt(placed)} but it is not in the pack`)
+    // (out of sight is not gone: the bed at home, 1400 blocks off, read as none and was forgotten)
+    const b0 = before && world.at(bot, before.x, before.y, before.z)
+    mem.set('bed', before && (!b0 || /_bed$/.test(b0.name)) ? before : null)
+  }
+  mem.set('bedHome', null)
+  return ok
+}
+// A BED FOR THE NIGHTS OUT: dug in, a night is ten minutes waited out, two to four of them an expedition (the spruce one of 2026-12-22
+// was out 94 minutes for 54 logs in the first two days); slept through, it is seconds - the night rules lay the carried bed (sleepHere)
+// and take it along. FROM STOCK ONLY, never a trip for it: a bed in the chests, or three wool the build has no use for and any three
+// planks. (white only while the build's own wool is all in stock)
+async function campBed () {
+  if (!mem.get().bed || shelter.hasBedItem(bot)) return
+  const bc = base.bankCounts(); const has = n => (bc[n] || 0) + inv.count(bot, n)
+  const need = (build.cachedStatus(bot) || {}).need || {}
+  const made = Object.keys(bc).find(n => /_bed$/.test(n) && bc[n] > (need[n] || 0))
+  if (made) { await base.withdraw(bot, made, 1); return }
+  const wools = Object.assign({}, bc, inv.counts(bot))
+  // (a colour the build places nothing more of; spareWool's own answer is null for a build with any white in it, 36 brown in the chests)
+  const asked = c => Object.keys(need).some(k => need[k] > 0 && ['_wool', '_carpet', '_bed', '_banner'].some(s => k === c + s))
+  const wool = Object.keys(wools).filter(n => /_wool$/.test(n) && n !== 'white_wool' && !asked(n.slice(0, -5)) && has(n) >= 3).sort((a, b) => has(b) - has(a))[0] || (demandRead && demandWool === 0 && has('white_wool') >= 3 ? 'white_wool' : null)
+  const planks = Object.keys(wools).filter(n => /_planks$/.test(n) && has(n) >= 3).sort((a, b) => (has(b) - (need[b] || 0)) - (has(a) - (need[a] || 0)))[0]
+  if (!wool || !planks) { log('dir', `no bed for the nights out: ${wool ? 'no three planks' : 'no three wool to spare'} in stock`); return }
+  for (const n of [wool, planks]) if (inv.count(bot, n) < 3) await base.withdraw(bot, n, 3 - inv.count(bot, n))
+  if (inv.count(bot, wool) < 3 || inv.count(bot, planks) < 3) return
+  await craft.craftItem(bot, wool.replace('_wool', '_bed'), 1, { held: true, noWithdraw: true })
+  log('dir', shelter.hasBedItem(bot) ? `a ${wool.replace('_wool', '_bed')} packed for the nights out` : 'the bed for the nights out was not made')
+}
 async function startExpedition (raw, land, n = 0) {
   if (expedition()) return true // (one at a time: the castle loop's second ask found it already set out)
   // packed from the bank while home is a short walk (the castle loop asks from the site): the food first - the pack's
@@ -2259,28 +3226,17 @@ async function startExpedition (raw, land, n = 0) {
   // cobblestone for the axes (audit 2026-09-28)
   let packed = false
   if (base.distHome(bot) < 64) {
-    // (NOTHING BUT THE KIT GOES: days out, a death is a grave thousands of blocks off. The trip's pre-deposit runs only on a
-    //  64-item haul, and the build window's blocks stay by the routine rule - the third spruce expedition set out with 3 iron
-    //  blocks (27 iron), dark oak slabs and planks, gravel, seeds; the second died to a witch with 130 items. Tools, armour,
-    //  food, the boat, torches and the scaffold's footing stay - base.keepCount and SCAFFOLD_WANT, 2026-10-04)
-    if ((mem.get().chests || []).length) {
-      const fill = {}; let need = build.SCAFFOLD_WANT
-      for (const [n, c] of Object.entries(inv.counts(bot)).filter(([n]) => build.FILLER_ITEMS.test(n)).sort((a, b) => b[1] - a[1])) { const t = Math.min(c, need); if (t > 0) { fill[n] = t; need -= t } }
-      await base.depositAll(bot, { keep: (b, i) => Math.max(base.keepCount(b, i), fill[i.name] || 0) }).catch(() => false)
-    }
-    for (const name of inv.GOOD_FOOD) {
-      if (inv.foodPoints(bot) >= foodOut({ land })) break
-      if (base.bankCount(name) > 0) await base.withdraw(bot, name, Math.min(16, base.bankCount(name))).catch(() => 0)
-    }
-    if (inv.count(bot, 'cobblestone') < COBBLE_OUT) await base.withdraw(bot, 'cobblestone', COBBLE_OUT - inv.count(bot, 'cobblestone')).catch(() => 0)
+    await packOut(raw, land)
     packed = true
   }
   const food = inv.foodPoints(bot)
   const guarded = expeditionGuarded()
   const want = foodOut({ land })
-  if (food < want || !expeditionReadyBarFood()) { log('dir', `${raw}: its country is past a day's walk - an expedition waits on ${food < want ? 'food (' + food + ' pts packed' + (packed ? ', the bank included' : ' (the bank not reached from here)') + ', ' + want + ' wanted - cooking and the farm make the rest)' : bot.health < 16 ? 'health' : !guarded ? 'armour (8 points) or a shield - the iron gear first' : 'a weapon and an axe'}`); return false }
+  if (food < want || !expeditionReadyBarFood()) { log('dir', `${raw}: its country is past a day's walk - an expedition waits on ${food < want ? 'food (' + food + ' pts packed' + (packed ? ', the bank included' : ' (the bank not reached from here)') + ', ' + want + ' wanted - cooking and the farm make the rest)' : bot.health < 16 ? 'health' : !guarded ? 'armour (8 points) - the iron gear first' : 'a weapon and an axe'}`); return false }
   const plant = !!(land && land.overnight) // (a plant's land: walked to and looked round - the expedition task's plant branch)
-  mem.set('expedition', { raw, to: land ? { x: land.x, z: land.z, biome: land.biome } : null, phase: 'out', at: Date.now(), nights: 0, day: day.dayNo(bot), dry: 0, packed, plant, n, food0: food })
+  mem.set('expedition', { raw, to: land ? { x: land.x, z: land.z, biome: land.biome, lead: !!land.lead } : null, phase: 'out', at: Date.now(), nights: 0, day: day.dayNo(bot), dry: 0, plant, n, food0: food })
+  if (land && land.spot) forage.spotOut(raw, land)
+  if (/_log$/.test(raw) || (land && (land.lead || land.spot))) forage.farOut(raw) // (forage.treesLead: three set out with no log of it, and its route shuts)
   // (the round trip in days of walking against the nights it may take - forage's EXPEDITION_WALK and MAX_NIGHTS are two
   //  numbers; said when they drift apart; audit 81(b))
   const days = landWalk(land) * 2 / 12000
@@ -2292,6 +3248,164 @@ function expedition () { return mem.get().expedition || null }
 // reading for decide's gate, the far trip task and the food task's target (a gate of 50 food against a packing of 48 asked
 // the food task again for ever; audit F72-2)
 function overnightLand (ft) { return !!ft && ft.kind === 'land' && !!(ft.land && ft.land.overnight) }
+// WHAT GROWS BESIDE THE WAY HOME: 606 sugar cane short, and the bot walked through a stand of it on its way out for spruce
+// with no trip ever made for cane - no layer had asked for it yet, 2026-12-22 22:22. A player coming home with room in the
+// pack cuts what the build is short of as he passes. Asked on the walk back only, by day, whole, with no mob about; a patch
+// is a few plants of one kind in the open, close by; each spot once a trip (e.wayside)
+const WAYSIDE_R = 32; const WAYSIDE_MIN = 4; const WAYSIDE_GAP_MS = 2000
+let waysideAt = 0
+let asideMs = 0 // (time spent on what else stood by the way: no part of what the trip's own raw costs - tripEnded; audit)
+// (the plant's spec: forage's, or craft's own GATHER row - sugar cane is no forage raw, and the walk home never asked for the
+//  one plant it was written for; audit 129)
+function waysideSpec (raw) {
+  // (AND WHAT ONLY SHEARS TAKE, with a pair in the pack: a dead bush, a fern - 4 dead bushes grow where the cactus does, and passed by they were an expedition of their own.
+  //  Leaves are a tree's work, not a pick by the way)
+  const s = forage.spec(raw); if (s) return s.kind === 'plant' || (s.kind === 'shears' && !s.leaves && s.drops === raw && forage.shearsHeld(bot)) ? s : null
+  const g = craft.GATHER[raw]; return g && g.plant ? { kind: 'plant', blocks: g.blocks, drops: raw, filter: g.filter, force: g.force } : null
+}
+function shearsCut (sp) {
+  return sp.kind !== 'shears' ? null : async b => {
+    if (!act.reach(bot, b.position, 3.5)) await move.goTo(bot, new goals.GoalNear(b.position.x, b.position.y, b.position.z, 2), { timeoutMs: 20000, dig: false, place: false, label: 'to the ' + b.name })
+    const at = world.at(bot, b.position.x, b.position.y, b.position.z)
+    return !!at && at.name === b.name && act.reach(bot, b.position, 4.5) && forage.shearBlock(bot, at)
+  }
+}
+// (WILD ONLY, anti-grief: nothing a hand made within 3 - a garden, a cane farm, a village's pumpkins; a tree's own logs are
+//  wild here; canefarm's wildWater asks the same of its spots; audit 129)
+function handMadeNear (p) { return forage.handMadeNear(bot, p) }
+// (one rule for the look and for the pick: the pick searched 48 round with neither the open sky nor the water rule, and walked
+//  to a cave's plant; audit 129)
+function waysideOk (sp, b) { return (!sp.filter || sp.filter(bot, b)) && !world.isWaterBlock(b) && gather.outOfZones(b) && world.openSky(bot, b.position, { throughTrees: true }) }
+let waysideNeed = null // { trip, short: [[raw, n]] } (the plants short, worked out once a trip and again after a pick: nothing else changes them out there)
+function waysideShort (e) {
+  if (waysideNeed && waysideNeed.trip === e.at) return waysideNeed.short
+  let raw = {}
+  try { const cs = build.getJob() && build.cachedStatus(bot); if (!cs) return []; raw = mats.planFor(bot, cs.need).raw } catch { return [] }
+  waysideNeed = { trip: e.at, short: Object.entries(raw).filter(([n, k]) => k > 0 && waysideSpec(n)) }
+  return waysideNeed.short
+}
+// (ONE rule for a pick that is not what the bot came for - by the way home and round a land: by day, whole, no mob about, fed for the walk)
+function asideFit (e) {
+  if (world.phase(bot) !== 'day' || world.ticksUntilNight(bot) < 1800 || bot.health < EXPEDITION_HP || bot.vehicle || inv.freeSlots(bot) < 4 || reflex.hostiles(24).some(h => h.e.name !== 'bat')) return false
+  // (never on a pack too thin for the walk home - the expedition's own floor: a trip that ended for food goes straight home)
+  const h = mem.get().home; return inv.foodPoints(bot) >= FOOD_BACK + (h ? walkFood(world.walkTicks(bot.entity.position, h), e) : 0)
+}
+// (out: ON THE WAY OUT AS WELL, what is a slot's worth of the pack - a few flowers, three mushrooms. A huge red mushroom stood 18 off the way out to the orange flowers, three red mushrooms
+//  short, and the walk went by it: their own trip was priced at 1006s, 2026-12-24 07:26. The 606 sugar cane wait for the walk home)
+const WAYSIDE_OUT = 16
+function wayside (e, out = false) {
+  if (Date.now() - waysideAt < WAYSIDE_GAP_MS) return null
+  waysideAt = Date.now()
+  if (world.feetInWater(bot) || base.distHome(bot) < 64 || !asideFit(e)) return null
+  const me = bot.entity.position
+  const kinds = waysideShort(e).filter(([, n]) => !out || n <= WAYSIDE_OUT); if (!kinds.length) return null
+  // (one look for them all, on the event loop: 19 kinds were 19 searches every 2s)
+  const any = new RegExp(kinds.map(([raw]) => `(?:${waysideSpec(raw).blocks.source})`).join('|'))
+  // (48 of a kind at most: the grass of a plain was the nearest two hundred by itself, and no flower beyond it was seen; audit)
+  const ofKind = {}
+  const near = world.findBlocks(bot, any, { maxDistance: WAYSIDE_R, count: 200, filter: b => Math.abs(b.position.y - me.y) <= 6 && (ofKind[b.name] = (ofKind[b.name] || 0) + 1) <= 48 })
+  for (const [raw, short] of near.length ? kinds : []) {
+    const sp = waysideSpec(raw)
+    const ok = b => sp.blocks.test(b.name) && waysideOk(sp, b) && !(e.wayside || []).some(q => q.raw === raw && world.dist2(q, b.position) < 48)
+    const seen = near.filter(ok).slice(0, 24).filter(b => !handMadeNear(b.position))
+    if (seen.length >= Math.min(WAYSIDE_MIN, short)) return { raw, sp, n: Math.min(short, seen.length), at: { x: seen[0].position.x, y: seen[0].position.y, z: seen[0].position.z } }
+  }
+  return null
+}
+async function waysidePick (e, s, stop) {
+  e.wayside = (e.wayside || []).concat([{ raw: s.raw, x: s.at.x, y: s.at.y, z: s.at.z }]); if (!e.dayTrip) mem.set('expedition', e); waysideNeed = null // (first: a pick that fails is not tried again this trip)
+  const n0 = inv.count(bot, s.sp.drops)
+  const seenWild = new Map(); const wild = p => { const k = `${p.x},${p.y},${p.z}`; if (!seenWild.has(k)) seenWild.set(k, !handMadeNear(p)); return seenWild.get(k) }
+  const t0 = Date.now()
+  log('dir', `on the way ${e.phase === 'out' ? 'out' : 'home'}: ${s.n} ${s.raw} by the way at ${move.fmt(s.at)}, the build is short of it - picking`)
+  await gather.pickPlants(bot, s.sp.blocks, s.sp.drops, s.n, { filter: b => world.dist2(b.position, s.at) < 48 && Math.abs(b.position.y - s.at.y) <= 12 && waysideOk(s.sp, b) && wild(b.position), force: !!s.sp.force, cut: shearsCut(s.sp), noExplore: true, label: s.raw, shouldStop: () => stop() || inv.freeSlots(bot) < 2 }).catch(err => log('dir', `picking by the way threw: ${err.message}`))
+  asideMs += Date.now() - t0
+  log('dir', `on the way ${e.phase === 'out' ? 'out' : 'home'}: +${inv.count(bot, s.sp.drops) - n0} ${s.raw}`)
+}
+// ...AND FROM ANY DAY TRIP: its walk home passes as much as an expedition's does. The same look, the same rules; the day's own stops end it
+async function tripHome () {
+  const e = { dayTrip: true, at: Date.now() }
+  for (let i = 0; i < 6 && base.distHome(bot) >= 64 && !dayStop(); i++) {
+    let spot = null
+    await base.goHome(bot, { shouldStop: () => dayStop() || !!(spot = spot || wayside(e)) }).catch(() => null)
+    if (!spot || dayStop()) return
+    await waysidePick(e, spot, dayStop)
+  }
+}
+// WHAT ELSE STANDS IN SIGHT OF A LAND WALKED TO (forage.landTrip's ctx.beside): every other plant the build is short of, wild and
+// under the open sky, picked before the walk home. The plan asked again after each kind: a cornflower is the blue flower's too
+async function besidePick (raw, stop) { const t0 = Date.now(); try { await besidePickInner(raw, stop) } finally { asideMs += Date.now() - t0 } }
+async function besidePickInner (raw, stop) {
+  const done = new Set([raw]); const key = { at: 'beside' + Date.now() }
+  while (!stop() && asideFit(expedition() || key)) { // (asked again before each kind; audit)
+    waysideNeed = null
+    const kinds = waysideShort(key).filter(([r]) => !done.has(r)); if (!kinds.length) return
+    const any = new RegExp(kinds.map(([r]) => `(?:${waysideSpec(r).blocks.source})`).join('|'))
+    const seenWild = new Map(); const wild = p => { const k = `${p.x},${p.y},${p.z}`; if (!seenWild.has(k)) seenWild.set(k, !handMadeNear(p)); return seenWild.get(k) }
+    const hits = await world.scanBlocks(bot, any, { maxDistance: Math.max(48, Math.min(world.sightReach(bot) || 48, 128)), count: 48, filter: b => kinds.some(([r]) => { const sp = waysideSpec(r); return sp.blocks.test(b.name) && (!sp.filter || sp.filter(bot, b)) }) && waysideOk({}, b) && wild(b.position) })
+    const next = kinds.find(([r]) => { const sp = waysideSpec(r); return hits.some(b => sp.blocks.test(b.name) && (!sp.filter || sp.filter(bot, b))) })
+    if (!next) return
+    const r = next[0]; const sp = waysideSpec(r)
+    // (what stands there, 48 at most: 606 sugar cane short is no afternoon beside a flower trip. Its own count - a meadow's grass is most of the look for all; audit)
+    // (a rose bush is two blocks and one plant; cocoa on a trunk, a vine, a cane stand over one another and are each their own: the two-block plants by name; audit)
+    const seen = await world.scanBlocks(bot, sp.blocks, { maxDistance: Math.max(48, Math.min(world.sightReach(bot) || 48, 128)), count: 48, filter: b => waysideOk(sp, b) && wild(b.position) })
+    const there = seen.filter(b => !seen.some(o => o.name === b.name && o.position.x === b.position.x && o.position.z === b.position.z && o.position.y === b.position.y - 1 && /^(tall_grass|large_fern|rose_bush|lilac|peony|sunflower|pitcher_plant)$/.test(b.name))).length
+    const n = Math.min(next[1], there); if (n < 1) { done.add(r); continue }
+    const n0 = inv.count(bot, sp.drops)
+    await gather.pickPlants(bot, sp.blocks, sp.drops, n, { label: r, noExplore: true, sight: true, force: !!sp.force, cut: shearsCut(sp), filter: b => waysideOk(sp, b) && wild(b.position), shouldStop: () => stop() || inv.freeSlots(bot) < 2 }).catch(err => log('dir', `picking ${r} threw: ${err.message}`))
+    const got = inv.count(bot, sp.drops) - n0
+    // (done with a kind only when its pick came up short: 10 orange tulips picked for the dye were the plan's 10 of 16 for the pots a
+    //  moment later, and the dye's own ten, struck off, stayed in the meadow - 2500b from home, 2026-12-24)
+    if (got < n) done.add(r)
+    log('dir', `while here: +${got} of ${n} ${r}`)
+  }
+}
+// (what the pack holds of a trip's raw: a class of plants - orange_flower - is no item, and ten orange tulips picked counted as none: the spot read as empty, on to the next land
+//  with them; audit 317)
+function tripHas (raw) { const s = forage.spec(raw); return inv.count(bot, s && s.kind === 'plant' && s.drops ? s.drops : raw) }
+// ONE LOOP FOR TWO: another plant the build is short of, seen past a day's walk from home as this one, and nearer to it than home is - the orange flowers 698b out and the
+// mushrooms 599, 458 between them, were two trips of 2600b where one round is 1755, 2026-12-24. On from here when the way round by it saves a third of a trip of its own at least
+// (less is no reason to carry the haul further out), while the build has nothing to place, the nights left hold it and the food reaches there and home
+const LOOP_SAVES = 1 / 3
+function loopOn (e) {
+  const h = mem.get().home; const cs = build.cachedStatus(bot)
+  if (!h || !cs || !buildDry(cs.name, false) || bot.health < EXPEDITION_HP || inv.freeSlots(bot) < 4) return null
+  let short = {}; try { short = mats.planFor(bot, cs.need).raw || {} } catch { return null }
+  const me = bot.entity.position; let best = null
+  for (const [raw, n] of Object.entries(short)) {
+    if (!(n > 0) || raw === e.raw || (e.done || []).includes(raw)) continue
+    // (A LAND ON THE MAP AS WELL AS A SPOT SEEN, for a short way round: it may hold none. Not the cactus that grows by home - landLead says so: the desert and the badlands by the warm sea were looked
+    //  round 17 times on the morning of 2026-12-24 and had one, and eleven plants by the bed give one every two minutes, only while the bot is there; audit 355)
+    const L = forage.spotLead(raw, me, []) || forage.landLead(raw, me, []); if (!L) continue
+    const round = world.walkTicks(me, { x: L.x, y: me.y, z: L.z }) + world.walkTicks({ x: L.x, y: h.y, z: L.z }, h) - world.walkTicks(me, h)
+    // (the nights are for finding a land: one on record is a day out of the way at most, the dawn rule's own measure)
+    if ((e.nights + 1 >= MAX_NIGHTS && round > 2 * LAST_LEG) || (!L.spot && round > LAST_LEG / 2)) continue
+    const own = world.dist2(L, h); const saves = own + world.dist2(me, h) - L.d
+    if (saves < 2 * own * LOOP_SAVES || (best && saves <= best.saves)) continue
+    if (inv.foodPoints(bot) < FOOD_BACK + walkFood(world.walkTicks(me, L) + world.walkTicks(L, h), e)) continue
+    best = { raw, n, L, saves }
+  }
+  return best
+}
+// (and gone on to it: the trip's haul in the pack, its next plant named; false when none pays)
+function goneOn (e, got, where = '') {
+  const on = loopOn(e); if (!on) return false
+  log('dir', `expedition for ${e.raw}: +${got}${where ? ' ' + where : ''} - and on to the ${on.L.biome} ${Math.round(on.L.d)}b from here for ${on.n} ${on.raw}: ${Math.round(on.saves)}b less than a trip of its own from home`)
+  waysideNeed = null; mem.set('expedition', Object.assign(e, { raw: on.raw, n: on.n, to: { x: on.L.x, z: on.L.z, biome: on.L.biome, lead: false }, done: (e.done || []).concat([e.raw]), searched: [], dry: 0 })); if (on.L.spot) { forage.spotOut(on.raw, on.L); forage.farOut(on.raw) } return true // (a spot's counted, a land's not: startExpedition)
+}
+// NOTHING TO GO HOME TO: what it is out for is all the build is still short of, and none of the rest can be placed. The nights bound a trip because the build waits at home; here it does not, and the walk
+// home with nothing is a walk out again to the next country: 1800 blocks each way, 2026-12-24 14:20. The food says when: the walk to the next look, home from there and a day over it (and the hurt line, a
+// death: watchExpedition) - and the gear it set out in: worn through out there, a player goes home for more; audit
+function onlyThisLeft (e) {
+  const cs = build.cachedStatus(bot); if (!e.plant || !cs || !cs.need || !buildDry(cs.name, false)) return false
+  let raw = {}; try { raw = mats.planFor(bot, cs.need).raw || {} } catch { return false }
+  if (!(raw[e.raw] > 0) || Object.keys(raw).some(r => r !== e.raw && r !== 'fuel' && raw[r] > 0)) return false
+  return expeditionGuarded() && !!inv.bestWeapon(bot) && foodForMore(e, e.to)
+}
+function foodForMore (e, to = null) {
+  const h = mem.get().home; const me = bot.entity.position; const at = to ? { x: to.x, y: me.y, z: to.z } : me
+  return inv.foodPoints(bot) >= FOOD_BACK + BURN_DAY + walkFood((to ? world.walkTicks(me, at) : 0) + (h ? world.walkTicks(at, h) : 0), e)
+}
 function endExpedition (why) { const e = expedition(); if (!e) return; if (e.phase !== 'back') { e.phase = 'back'; e.why = why; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: ${why} - heading home`) } }
 // (nights out: the same phase edge as notToday - night seen, or the clock wrapping past dawn in a bed)
 function watchExpedition () {
@@ -2300,12 +3414,22 @@ function watchExpedition () {
   if (e.day == null) { e.day = dn; mem.set('expedition', e) }
   if (dn > e.day) {
     e.nights += dn - e.day; mem.set('expedition', Object.assign(e, { day: dn })) // (a new day: day.js)
-    log('dir', `expedition for ${e.raw}: dawn after night ${e.nights} - ${inv.count(bot, e.raw)} ${e.raw} in the pack, ${inv.foodPoints(bot)} food pts, ${Math.round(base.distHome(bot))}b from home`)
+    log('dir', `expedition for ${e.raw}: dawn after night ${e.nights} - ${tripHas(e.raw)} ${e.raw} in the pack, ${inv.foodPoints(bot)} food pts, ${Math.round(base.distHome(bot))}b from home`)
     // (the nights are for finding it: its country found at the end - a grove sighted on the third evening, 1300b out -
     //  gets one more day to fill the pack, not a turn for home empty-handed with the trees in view; 2026-09-28)
     if (e.phase === 'out' && e.nights >= MAX_NIGHTS) {
-      const land = gather.speciesLand(e.raw, bot.entity.position)
-      if (land && land.d < 300 && !e.extended && inv.foodPoints(bot) >= FOOD_OUT / 2) { e.extended = true; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: ${e.nights} nights out, but its country (the ${land.biome}) is ${Math.round(land.d)}b off - one more day to fill the pack`) } else endExpedition(`${e.nights} nights out`)
+      // (a plant's land is forage's to name: asked of the trees' table, a desert in view on the third evening was no country of the cactus, and the dawn turned for home; audit 331)
+      const land = e.plant ? forage.landLead(e.raw, bot.entity.position, e.searched || []) : gather.speciesLand(e.raw, bot.entity.position)
+      // (IN ITS COUNTRY, AND NOTHING ELSE TO PLACE: the nights are for finding it, and it is found. Turned home from a badlands half looked round, the 3800 blocks back and out again are six days for the
+      //  one day more; 2026-12-24. The food for the walk home and a day over it ends this, and the lands themselves: none is looked at twice in a trip)
+      const cs = build.cachedStatus(bot)
+      const stays = !!(land && land.d < 300 && cs && buildDry(cs.name, false) && foodForMore(e))
+      if (!stays && e.to && onlyThisLeft(e)) { if (e.to.lead) { e.last = { x: e.to.x, z: e.to.z }; mem.set('expedition', e) } log('dir', `expedition for ${e.raw}: ${e.nights} nights out, and it is all the build still wants - looking on, ${inv.foodPoints(bot)} food pts`) } else if (stays) log('dir', `expedition for ${e.raw}: ${e.nights} nights out, in its country (more of the ${land.biome} ${Math.round(land.d)}b off) and nothing else to place - looking on`)
+      else if (land && land.d < 300 && !e.extended && inv.foodPoints(bot) >= FOOD_OUT / 2) { e.extended = true; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: ${e.nights} nights out, but its country (the ${land.biome}) is ${Math.round(land.d)}b off - one more day to fill the pack`) }
+      // (THE COUNTRY IT IS ON ITS WAY TO, near: the walk there is made, the look is not. 2300 blocks towards it and turned round at the last dawn 500 short, it had seen nothing for a day's walk; audit 332)
+      // (A LAND ON RECORD THE SAME, and a whole day's walk: it is there for certain. Three days out made 3471 blocks on 2026-12-24 and the warm sea lies 3548 off - no land within 300, no lead: turned for home
+      //  at its door, and out again the next day. Two dawns of it at most: a day out there made 1084 to 1729; audit 349)
+      else if (e.plant && e.to && (e.to.lead ? !e.extended : e.nights < MAX_NIGHTS + 2) && inv.foodPoints(bot) >= FOOD_OUT / 2 && world.walkTicks(bot.entity.position, { x: e.to.x, y: bot.entity.position.y, z: e.to.z }) <= (e.to.lead ? LAST_LEG : 2 * LAST_LEG)) { e.extended = true; e.last = { x: e.to.x, z: e.to.z }; mem.set('expedition', e); log('dir', `expedition for ${e.raw}: ${e.nights} nights out, but the ${e.to.biome} it is bound for is ${Math.round(world.dist2(e.to, bot.entity.position))}b off - that look first, and home`) } else endExpedition(`${e.nights} nights out`)
     }
   }
   // (nearly died out there - down to the hurt line: a player 600b from home in pillager country goes home, healed first,
@@ -2327,6 +3451,7 @@ const noneStreak = mem.persistedMap('noneStreak') // raw -> { until, n }: days r
 // (the build's backbone takes four: an empty trip can be a failed walk, a full pack, a creeper's hold - two of those and
 //  the castle's main raw would be off for the day, a bigger stall than the one this stops; audit)
 const CORE_RAW = /(_log|^log|^cobblestone|^sand|^clay_ball|^fuel|^coal|^stone|^dirt|^gravel)$/
+let tripGrown = 0; let tripWildRan = false // (the running trip's garden yield, and whether its wild part ran - gatherFor)
 async function gatherFor (raw, short) {
   reflex.setCautious(true) // (an optional trip does not fight: cover over a charge - reflex.setCautious)
   let ok = false
@@ -2334,13 +3459,18 @@ async function gatherFor (raw, short) {
   const re = new RegExp(`^${raw}$`)
   const got = () => inv.count(bot, re) + Object.entries(base.bankCounts()).filter(([n]) => re.test(n)).reduce((a, [, c]) => a + c, 0)
   const had = got(); const t0 = Date.now()
+  tripGrown = 0; tripWildRan = false
   try { ok = await gatherForInner(raw, short); return ok } finally {
     reflex.setCautious(false)
     // (none at all: a trip that got some fell short, and found where they are)
     // (a trip the dusk cut short counts too once it had looked - two minutes and more: the deepslate trips mined 0/17 for
     //  six minutes each and ended "stopped" at dusk, so none ever counted and the next day's round went again)
-    if (got() > had) noneStreak.delete(raw) // (found some: the streak is over)
-    if (!ok && got() <= had && !notToday.has(raw) && (!dayStop() || Date.now() - t0 > 120000) && !forage.tripWasCut(raw, t0)) {
+    // (THE WILD'S OWN YIELD: the garden's flowers are no wild ones found - counted in, every round's 200b walk to the
+    //  picked-out spots went uncounted and a garden day cleared the streak; audit F89-2. No garden: as before)
+    const wild = got() - had - tripGrown
+    if (wild > 0) noneStreak.delete(raw) // (found some: the streak is over)
+    const wildEmpty = tripGrown > 0 ? tripWildRan && wild <= 0 : !ok && got() <= had
+    if (wildEmpty && !notToday.has(raw) && (!dayStop() || Date.now() - t0 > 120000) && !forage.tripWasCut(raw, t0)) {
       const d = day.dayNo(bot); const e = emptyTrips.get(raw); const n = e && e.day === d ? e.n + 1 : 1
       emptyTrips.set(raw, { day: d, n })
       // (DAY AFTER DAY none: the hold grows a day a time (to four) - flowers round home picked out, the dandelion and bluet
@@ -2356,10 +3486,14 @@ async function gatherFor (raw, short) {
     }
   }
 }
-async function gatherForInner (raw, short) {
-  if (dayStop()) return false
-  const put = notToday.get(raw)
-  if (put) { if (!(day.dayNo(bot) > put.day) || world.isNight(bot)) return false; notToday.delete(raw); log('dir', `${raw}: a new day - the trip is open again`) }
+const CHEST_TICKS = 200 // (the haul into the chests: 3-8s of it seen)
+// dusk enough for home, the chests and the walk on to the mine's head - all but the 32b a night walk is allowed (decideInner's nightWalk)
+function nightDetour () {
+  const h = mem.get().home; if (!h || world.phase(bot) !== 'dusk') return false
+  const m = mem.get().mine; const e = m && m.entrance
+  return world.walkTicks(bot.entity.position, h) + CHEST_TICKS + (e ? world.walkTicks(h, e) * Math.max(0, 1 - 32 / Math.max(1, world.dist2(h, e))) : 0) <= world.ticksUntilNight(bot)
+}
+async function emptyPackFor (raw, short, shouldStop) {
   // AN EMPTY PACK FOR THE TRIP: a trip is sized by the room in the pack, and the pack left home with what the builder
   // had drawn out and the last trips brought - 300-400 items stored only after the walk back ("home with 405 items to
   // store", 2026-09-28). At home, the haul goes in first: the same line as the deposit's own (haulSize >= 64)
@@ -2367,7 +3501,7 @@ async function gatherForInner (raw, short) {
   //  "pack full - taking the haul home" two minutes into a trip, the walk home and back, then dusk; audit 2026-10-03)
   // (ANY trip, not only cobble: an oak_leaves trip set out from the site with the window's blocks in the pack - "the pack is
   //  full - no oak_planks taken", the shears' sticks never made, a birch felled 79b out for nothing, 2026-10-03)
-  if (base.distHome(bot) >= 24 && (mem.get().chests || []).length && (haulSize() >= 64 || inv.freeSlots(bot) < 4)) await base.goHome(bot, { shouldStop: dayStop }).catch(() => null)
+  if (base.distHome(bot) >= 24 && (mem.get().chests || []).length && (haulSize() >= 64 || inv.freeSlots(bot) < 4)) await base.goHome(bot, { shouldStop }).catch(() => null)
   // (the trip's own room - its batch in stacks and a margin: the at-home emptying is asked for it too, so a log trip never
   //  leaves with 5 slots for 192 logs; not the far walk home - trips from the castle's far end start there as before; audit 38)
   let st = 64; try { const it = bot.registry.itemsByName[raw]; if (it && it.stackSize) st = it.stackSize } catch {}
@@ -2388,7 +3522,7 @@ async function gatherForInner (raw, short) {
     await base.depositAll(bot, { keep: (b, i) => Math.max(depositKeep(b, i), fill[i.name] || 0) }).catch(() => false)
     const out = []
     if (inv.freeSlots(bot) < room) {
-      const lowY = {}; const rdy = {}; let needs = {}; try { needs = build.nextNeeds(bot, WINDOW_LAYERS, lowY, rdy) || {} } catch {}
+      const lowY = {}; const rdy = {}; let needs = {}; try { needs = build.nextNeeds(bot, WINDOW_LAYERS, lowY, rdy, null, { work: true }) || {} } catch {}
       const { order } = windowOrder(needs, lowY, rdy)
       const ranked = order.map(([nm]) => nm); for (const nm of new Set(inv.items(bot).map(i => i.name))) if (!ranked.includes(nm)) ranked.push(nm) // (claimed, not in the window: before nothing - after the window's own, read backwards)
       const stacksOver = nm => { const its = inv.items(bot).filter(i => i.name === nm); if (!its.length) return 0; const k = floor(bot, its[0]); if (k === Infinity) return 0; return Math.max(0, its.length - Math.ceil(k / (its[0].stackSize || 64))) }
@@ -2398,9 +3532,20 @@ async function gatherForInner (raw, short) {
     }
     log('dir', `emptied the pack for the ${raw} trip: ${before} -> ${inv.freeSlots(bot)} free slots (its room ${room})${out.length ? ` - the window's ${out.slice(0, 6).join(', ')}${out.length > 6 ? ` and ${out.length - 6} more` : ''} back in the chest for it` : ''}`)
   }
+}
+async function gatherForInner (raw, short) {
+  if (dayStop()) return false
+  const put = notToday.get(raw)
+  let gardenOnly = false // (the wild held, the garden open: no walk out - the hold still stands for the wild)
+  if (put) {
+    // (FOUND NONE IS THE WILD'S: a flower the garden by home can grow today goes there all the same - forage.gardenOpen)
+    if (!world.isNight(bot) && !(day.dayNo(bot) > put.day) && forage.gardenOpen(bot, raw)) { gardenOnly = true; log('dir', `${raw}: the wild trips found none - the garden by home may grow it (the garden only)`) }
+    else { if (!(day.dayNo(bot) > put.day) || world.isNight(bot)) return false; notToday.delete(raw); log('dir', `${raw}: a new day - the trip is open again`) }
+  }
+  await emptyPackFor(raw, short, dayStop)
   const batch = Math.min(short, tripRoom())
   // (ironKeep: the gear's ingots - gearIronKeep - for a trip's own crafts to leave alone: the spare shears; audit)
-  const ctx = { shouldStop: dayStop, ironKeep: () => gearIronKeep().iron_ingot }
+  const ctx = { shouldStop: dayStop, ironKeep: () => gearIronKeep().iron_ingot, gardenOnly, onGrown: k => { tripGrown += k }, onWild: () => { tripWildRan = true }, beside: r => besidePick(r, dayStop) }
   switch (raw) {
     // clay: a big batch - the walk to the water costs more than the digging (up to 64 blocks, 256 balls)
     case 'clay_ball': return clay.gather(bot, Math.min(short, 256), ctx)
@@ -2455,7 +3600,7 @@ async function gatherForInner (raw, short) {
         let tried = 0
         // (a site a shooter covers, or a creeper walks, is no coal site: the valley under the outcrop had both, and the bot
         //  died there with 250 items, 2026-09-28; audit)
-        const unsafe = pos => Object.values(bot.entities).some(e => e && e.position && ((reflex.RANGED.has(e.name) && e.position.distanceTo(pos) < 20) || (e.name === 'creeper' && e.position.distanceTo(pos) < 12)))
+        const unsafe = pos => Object.values(bot.entities).some(e => e && e.position && ((reflex.shoots(e) && e.position.distanceTo(pos) < 20) || (e.name === 'creeper' && e.position.distanceTo(pos) < 12)))
         const pick = async () => {
           const seen = home ? await world.scanBlocks(bot, /^(coal_ore|deepslate_coal_ore)$/, { maxDistance: 96, count: 200, point: home, filter: b => world.dist2(b.position, home) > 48 && !move.inZone(b.position, 2) && !gather.onGrounds(b.position) && skyFace(b) && !worked.some(w => world.dist3(w, b.position) <= 8) && !unsafe(b.position) }).catch(() => []) : []
           const me = bot.entity.position
@@ -2515,11 +3660,30 @@ async function gatherForInner (raw, short) {
       const w = pen.pen() ? pen.work(bot, penArgs()) : null
       if (w && w.kind !== 'build') {
         log('dir', `${raw}: the pen first - ${w.why}`)
-        if (await pen.run(bot, w.kind, ctx).catch(e => { log('dir', `the pen's ${w.kind} threw: ${e.message}`); return false })) return true
+        if (await pen.run(bot, w.kind, PEN_SHORT.has(w.kind) ? { ...ctx, shouldStop: penStop(w.kind) } : ctx).catch(e => { log('dir', `the pen's ${w.kind} threw: ${e.message}`); return false })) return true
       }
       return food.woolFor(bot, Math.min(short, 16), ctx)
     }
-    case 'red_flower': return gather.pickPlants(bot, /^(poppy|red_tulip|rose_bush)$/, /^(poppy|red_tulip|rose_bush)$/, Math.min(short, 16), ctx)
+    // (the cattle first, as the sheep: what the herd has over its breeders, or its feeding - then the open range)
+    case 'leather': {
+      const w = pen.cows.pen() ? pen.cows.work(bot, cowArgs()) : null
+      if (w && w.kind !== 'build') {
+        log('dir', `${raw}: the pen first - ${w.why}`)
+        const l0 = inv.count(bot, 'leather')
+        const ok = await pen.cows.run(bot, w.kind, PEN_SHORT.has(w.kind) ? { ...ctx, shouldStop: penStop(w.kind) } : ctx).catch(e => { log('dir', `the cattle's ${w.kind} threw: ${e.message}`); return false })
+        // (a herd led in is this trip's work done: the hides come of it - the open range only when the pen had nothing to do)
+        if (inv.count(bot, 'leather') > l0 || (ok && w.kind === 'stock')) return true
+      }
+      return craft.ensure(bot, raw, inv.count(bot, raw) + batch, Object.assign({ fresh: raw }, ctx))
+    }
+    case 'red_flower': {
+      // (the garden by home first - forage.growFlowers; the wild's walk for what it did not grow)
+      const want = Math.min(short, 16)
+      const grown = forage.gardenOpen(bot, raw) ? await forage.growFlowers(bot, raw, want, ctx).catch(e => { log('dir', `red_flower: the garden threw: ${e.message}`); return 0 }) : 0
+      if (grown >= want || dayStop() || ctx.gardenOnly) return grown > 0
+      if (ctx.onWild) ctx.onWild()
+      return (await gather.pickPlants(bot, /^(poppy|red_tulip|rose_bush)$/, /^(poppy|red_tulip|rose_bush)$/, want - grown, Object.assign({}, ctx, { label: raw }))) || grown > 0
+    }
     default:
       // A SPECIES' LOGS (an exact-wood build asks for spruce_log, not 'log'): the orchard's grown trees of THAT species first
       // - a mega spruce is 30-60 logs twenty blocks from home. Routed straight to the wild chop, the spruce trip cut one
@@ -2531,7 +3695,7 @@ async function gatherForInner (raw, short) {
       {
         const before = inv.count(bot, raw)
         const t0 = Date.now()
-        const ok = await craft.ensure(bot, raw, before + batch, raw === 'string' ? Object.assign({ web: true }, ctx) : ctx) // (the build's string: the mineshaft's webs are this trip's, never a craft's)
+        const ok = await craft.ensure(bot, raw, before + batch, Object.assign({ fresh: raw, web: raw === 'string' }, ctx)) // (the build's string: the mineshaft's webs are this trip's, never a craft's)
         // a species log (exact wood) that no trip finds is searched out round this home like any forage source: its cells
         // wait instead of a daily trip for dark oak that does not grow here (audit #14) - but only a real search counts: a
         // trip cut short by dusk, danger or a full pack is not "none here" (R7, 2026-09-27)
@@ -2542,7 +3706,8 @@ async function gatherForInner (raw, short) {
             // (past the daylight left - the day's round trip, or a whole day's - it sets out anyway while a real stretch of the day
             //  is left, and camps where the night finds it: waited for a dawn start, the 424b dark oak trip was "not today" every
             //  afternoon and the castle stood on it (the operator, 2026-09-28))
-            if ((o.trip > DAWN_TICKS || world.ticksUntilNight(bot) > 2400) && await startExpedition(raw, o.land)) { /* (logged there) */ } else { notToday.set(raw, { day: day.dayNo(bot) }); mem.set('farTrip', { raw, land: o.land || null, day: day.dayNo(bot) }); log('dir', `${raw}: not today - too far for the daylight left - first thing tomorrow`) }
+            if (!farLogsPay(raw, o.land)) notToday.set(raw, { day: day.dayNo(bot) })
+            else if ((o.trip > DAWN_TICKS || world.ticksUntilNight(bot) > 2400) && await startExpedition(raw, o.land)) { /* (logged there) */ } else { notToday.set(raw, { day: day.dayNo(bot) }); mem.set('farTrip', { raw, land: o.land || null, day: day.dayNo(bot) }); log('dir', `${raw}: not today - too far for the daylight left - first thing tomorrow`) }
           }
           forage.noteTrip(raw, inv.count(bot, raw) - before, searched ? 'no trees of it found' : `cut short (${o && o.at >= t0 ? o.outcome : 'no chop ran'})`, { searched })
         }
@@ -2587,7 +3752,9 @@ async function loop () {
           } catch {}
         }
       })()
+      let had = null; try { had = holdings() } catch {}
       try { ok = await scope.run(fn) } catch (e) { log('dir', `${d.name} threw: ${e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e.message}`) }
+      try { tookOff(had) } catch (e) { log('dir', 'the shortfall was not brought up to date: ' + e.message) }
       watching = false // (not awaited: its sleep would add up to a second to every round - it ends on its own next wake)
       if (!taskCancelled()) { try { await craft.packUpTables(bot) } catch {} } // (the task's field tables, once it is over - never after an operator stop, audit #40)
       running = false
@@ -2628,6 +3795,7 @@ function recent () { const now = Date.now(); return recentDecisions.map(r => `${
 async function start (b) {
   bot = b
   base.setDepositKeep(bandKeep) // (the deposits' one keep: base.depositKeepOf)
+  if (mem.get().bedHome) { mem.set('bed', mem.get().bedHome); mem.set('bedHome', null) } // (cut off in a camp's bed: mine is the one at home - sleepHere)
   // the planner exists from the start: until the first plan, unsourced() answered "sourced" for everything (audit #36)
   try { mats.getPlanner(bot) } catch {}
   // respawned inside the safehouse: the door shut before anything else (a door left open under a patrol was a window
@@ -2637,8 +3805,9 @@ async function start (b) {
   bot.on('spawn', () => { siteSeenJob = null; setTimeout(() => { try { if (bot.entity && move.insideHut(world.feetPos(bot))) hut.shutDoor(bot).catch(() => {}) } catch {} }, 1500) })
   baseZone()
   orchard.setZone()
-  pen.setZone()
+  pen.setZone(); pen.cows.setZone()
   const bj = mem.get().build
+  build.registerBuilt() // (before the plan is read: one that does not load leaves its build standing here unknown)
   if (bj) { try { await build.setJob(bot, bj.name, bj.origin, { exactWood: bj.exactWood === true }) } catch (e) { log('dir', `couldn't load build ${bj.name}: ${e.message}`) } }
   // a saved base with no box on record gets it from its build (saved while the job was still loading: our own hub read as
   // someone else's place, 2026-10-06) - before the foreign start, whose prune then forgets the wrong record

@@ -21,7 +21,7 @@ const KIT_KEEP = {
 // the hands take) - and nothing under it. Kept by name, every tool stayed: four stone swords beside the iron one, a second
 // shovel and pickaxe, back from a grave run, and the band's two kinds found no slot ("no room for dark_oak_stairs ... 3 slots
 // free", the round off on a trip, 2026-10-07 11:51). The rest is haul: the bank's spares (SPARE_KIT, one of each banked,
-// spareKit's own count) come from it. ENOUGH FOR A JOB (inv.TOOL_JOB_USES, the largest ask of any tool check): the hands'
+// spareKit's own count) come from it. ENOUGH FOR A JOB (inv.jobUsesOf, the largest ask of any tool check): the hands'
 // tool with fewer uses left than that keeps a spare beside it - one that meets it if the pack has one, the highest tier and
 // the most uses else - or an iron pick at 4 uses went down a mine with its stone spare banked, and a fresh copy made for the
 // check went to the bank instead of the worn one (audit). Which copies go: the most worn first (depositByWear). A kind with
@@ -34,10 +34,16 @@ function toolsKept (bot, kind) {
   const top = Math.max(...all.map(i => inv.tierOf(i.name)))
   const main = all.filter(i => inv.tierOf(i.name) === top).sort((a, b) => uses(b) - uses(a))[0] // (the hands' tool: its best copy)
   const kept = [main]
-  if (uses(main) < inv.TOOL_JOB_USES) {
-    const J = inv.TOOL_JOB_USES
+  const J = inv.jobUsesOf(kind)
+  if (uses(main) < J) {
     const spare = all.filter(i => i !== main).sort((a, b) => ((uses(b) >= J) - (uses(a) >= J)) || (inv.tierOf(b.name) - inv.tierOf(a.name)) || (uses(b) - uses(a)))[0]
     if (spare) kept.push(spare)
+  }
+  // (AND THE STONE PICKAXE BESIDE AN IRON ONE: inv.workPick digs with it all that stone takes - banked at every deposit, the iron one
+  //  did that work and wore out on it: made 01:49, gone at 01:59, 2026-12-23; audit 156)
+  if (kind === 'pickaxe' && top >= 3 && !kept.some(i => inv.tierOf(i.name) === 2)) {
+    const stone = all.filter(i => inv.tierOf(i.name) === 2).sort((a, b) => uses(b) - uses(a))[0]
+    if (stone) kept.push(stone)
   }
   return kept
 }
@@ -48,8 +54,9 @@ function toolKeep (bot, name) {
 }
 function keepCount (bot, item) {
   if (TOOL_KIND_RE.test(item.name)) return toolKeep(bot, item.name)
-  if (/_(helmet|chestplate|leggings|boots)$/.test(item.name)) return Infinity
-  if (/_bed$/.test(item.name)) return 1
+  // (a piece worse than the one worn on its place is the chest's: a copper helmet lay in a slot of the pack for good under the iron one, and goes with the rest in a death, 2026-12-23)
+  if (/_(helmet|chestplate|leggings|boots)$/.test(item.name)) return inv.outworn(bot, item.name) ? 0 : Infinity
+  if (/_bed$/.test(item.name)) return mem.get().bed && !mem.get().expedition ? 0 : 1 // (one to sleep in: none while the one at home stands, but on an expedition - its nights)
   if (/_boat$/.test(item.name)) return 1 // (the kit's boat: the water here needs one)
   if (KIT_KEEP[item.name] != null) return KIT_KEEP[item.name]
   return 0
@@ -154,7 +161,7 @@ async function openChest (bot, p) {
       const from = bot.entity.position.floored()
       const placeStuck = move.stuckPlace(bot, from) // (every walk fails at once from here: the place, not this chest)
       if (move.isVerdict(r) && !placeStuck) unreachable.set(key(p), { at: Date.now(), from: { x: from.x, y: from.y, z: from.z } })
-      log('base', `can't reach the chest at ${move.fmt(p)} (${r.why}) - ${placeStuck ? 'every walk fails from ' + move.fmt(from) + ': the place is stuck, not the chest' : 'skipping it for a while'}`)
+      log('base', `can't reach the chest at ${move.fmt(p)} (${r.why}) - ${placeStuck ? 'every walk fails from ' + move.fmt(from) + ': the place is stuck, not the chest' : move.isVerdict(r) ? 'skipping it for a while' : 'cut short, no mark against it'}`)
       return null
     }
   }
@@ -236,6 +243,7 @@ function safeShort (bot, name) { const k = safeKind(name); return k && indoorChe
 // (THE WITHDRAW'S WALK: the chests it opens are those within this of where I stand - one number, the withdraws' and
 //  chestWithinWalk's, the director's "home first" for the window; audit F36-1)
 const WITHDRAW_WALK = 64
+const BANK_HOME = 600 // (the farthest off a need of the bank's - food, a smelt's coal - is a walk home; further out a trip lives off the land)
 function chestWithinWalk (bot) { const me = bot.entity && bot.entity.position; return !!me && knownChests(bot).some(p => world.dist3(p, me) <= WITHDRAW_WALK) }
 async function withdraw (bot, name, n, { maxWalk = WITHDRAW_WALK, only = null, needRoom = false } = {}) {
   if (n <= 0) return 0
@@ -247,7 +255,7 @@ async function withdraw (bot, name, n, { maxWalk = WITHDRAW_WALK, only = null, n
   // (A FULL PACK takes nothing: no free slot and no stack of it with room - the junk out first, and with still no room, said
   //  once and stopped. Each chest was opened in turn, "inventory is full" fifteen times over in 30s, and the trip after it
   //  went mining with no room to pick up the cobble its next pickaxe needed, 2026-10-02)
-  const room = () => inv.freeSlots(bot) > 0 || inv.items(bot).some(i => i.name === name && i.count < (i.stackSize || 64))
+  const room = () => inv.fits(bot, name)
   // (`needRoom`: the caller's item is a NEED, not a fill - a slot is made for it as a player puts a stack back to take what
   //  he came for: makeRoom, the haul first, then the window's blocks (they come back with the next withdraw), the kit kept.
   //  4602 wheat_seeds in the chests and the farm's 49 cells bare - "the pack is full - no wheat_seeds taken", the bread
@@ -294,17 +302,20 @@ async function withdraw (bot, name, n, { maxWalk = WITHDRAW_WALK, only = null, n
 // reached: the band's dark oak stairs stayed in the chest while 3 signs and 3 doors came out of the near one, "placed 0,
 // waiting on dark_oak_stairs", 2026-10-07 12:29. Each item here leaves room for every item ahead of it that this chest cannot
 // give and the bank holds elsewhere. Pure: here(nm) - this chest's count; bank(nm) - the whole bank's (this chest included)
-function withdrawPlan (bot, wants, here, slots, bank) {
+// (WHAT A STACK IN THE PACK STILL HOLDS WANTS NO SLOT - `part(nm)`, the room in the pack's own stacks of it: at the slots kept free nothing at all came out, 182 of
+//  345 withdraws in a day began there, and the bot went 20 blocks up a way with 3 panes of the 11 it had cells for, 8 in the chest, 2026-12-23 21:20)
+function partRoom (bot, nm) { return inv.items(bot).filter(i => i.name === nm).reduce((s, i) => s + Math.max(0, (i.stackSize || 64) - i.count), 0) }
+function withdrawPlan (bot, wants, here, slots, bank, part = () => 0) {
   const stackOf = nm => { const d = (bot.registry || world.data(bot)).itemsByName[nm]; return (d && d.stackSize) || 64 }
   const out = []; let reserve = 0
   for (const [nm, n] of wants) {
     const h = here(nm); const st = stackOf(nm)
-    const k = Math.max(0, Math.min(h, n, (slots - reserve) * st))
-    if (k > 0) { out.push([nm, k]); slots -= Math.ceil(k / st) }
+    const pr = part(nm)
+    const k = Math.max(0, Math.min(h, n, pr + Math.max(0, slots - reserve) * st))
+    if (k > 0) { out.push([nm, k]); slots -= Math.ceil(Math.max(0, k - pr) / st) }
     // (what is still wanted of it after this chest, and lies in another: its slots kept for it from every item after it)
     const elsewhere = Math.min(n - k, Math.max(0, bank(nm) - h))
-    if (elsewhere > 0) reserve += Math.ceil(elsewhere / st)
-    if (slots - reserve <= 0) break
+    if (elsewhere > 0) reserve += Math.ceil(Math.max(0, elsewhere - Math.max(0, pr - k)) / st)
   }
   return out
 }
@@ -339,24 +350,28 @@ async function withdrawMany (bot, list, { keepFree = 2, maxWalk = WITHDRAW_WALK 
   const chests = knownChests(bot) // (once a withdraw: knownChests searches round home for chests each call)
   const reachable = () => chests.filter(p => !tried.has(key(p)) && world.dist3(p, bot.entity.position) <= maxWalk)
   const cached = p => { const c = chestCache()[key(p)]; return c && c.items ? c.items : null }
-  const rankOf = p => { const its = cached(p); if (!its) return want.size; let i = 0; for (const nm of want.keys()) { if (its[nm]) return i; i++ } return Infinity }
+  const rankOf = (p, only = null) => { const its = cached(p); if (!its) return only ? Infinity : want.size; let i = 0; for (const nm of want.keys()) { if (its[nm] && (!only || only.has(nm))) return i; i++ } return Infinity }
   const bankLeft = nm => reachable().reduce((s, p) => s + ((cached(p) || {})[nm] || 0), 0)
   for (;;) {
-    if (!want.size || inv.freeSlots(bot) <= keepFree) break
-    const cands = reachable().map(p => ({ p, r: rankOf(p), d: world.dist3(p, bot.entity.position) })).filter(e => e.r !== Infinity).sort((a, b) => (a.r - b.r) || (a.d - b.d))
+    if (!want.size) break
+    // (no slot left to fill: only what goes on a stack already carried, the chests that hold none of it not opened)
+    const tight = inv.freeSlots(bot) <= keepFree
+    const parts = new Map(); for (const nm of want.keys()) { const r = partRoom(bot, nm); if (r > 0) parts.set(nm, r) }
+    if (tight && (!parts.size || inv.freeSlots(bot) < 1)) break // (with none free at all the window's own withdraw refuses, stack or no stack: every chest opened for nothing; audit)
+    const cands = reachable().map(p => ({ p, r: rankOf(p, tight ? parts : null), d: world.dist3(p, bot.entity.position) })).filter(e => e.r !== Infinity).sort((a, b) => (a.r - b.r) || (a.d - b.d))
     if (!cands.length) break
     const p = cands[0].p; tried.add(key(p))
     const w = await openChest(bot, p)
     if (!w) continue
     opened++
     // (the slots this opening may fill, counted from before it - the pack's own count is the window's while it is open)
-    let slots = inv.freeSlots(bot) - keepFree
+    let slots = Math.max(0, inv.freeSlots(bot) - keepFree)
     try {
       const here = nm => w.containerItems().filter(i => i.name === nm).reduce((s, i) => s + i.count, 0)
-      const plan = withdrawPlan(bot, [...want], here, slots, nm => here(nm) + bankLeft(nm)) // (this chest's own count + the chests still to open)
+      const plan = withdrawPlan(bot, [...want], here, slots, nm => here(nm) + bankLeft(nm), nm => parts.get(nm) || 0) // (this chest's own count + the chests still to open)
       for (const [nm, k] of plan) {
         const its = w.containerItems().filter(i => i.name === nm)
-        try { await w.withdraw(its[0].type, null, k); slots -= Math.ceil(k / ((its[0] && its[0].stackSize) || 64)) } catch (e) { log('base', `withdraw ${nm} failed: ${e.message}`); if (/inventory is full/i.test(e.message || '')) break }
+        try { await w.withdraw(its[0].type, null, k); slots -= Math.ceil(Math.max(0, k - (parts.get(nm) || 0)) / ((its[0] && its[0].stackSize) || 64)) } catch (e) { log('base', `withdraw ${nm} failed: ${e.message}`); if (/inventory is full/i.test(e.message || '')) break }
       }
       refreshCache(w, p)
     } finally { try { w.close() } catch {} }
@@ -527,10 +542,10 @@ async function topUpSafeStock (bot, keep) {
   if (put.length) log('base', `the safehouse's own stock topped up at ${move.fmt(target)}: ${put.map(([nm, m]) => `${m} ${nm}`).join(', ')} (food ${indoorCount(bot, 'food')}/${SAFE_STOCK.food}, arrows ${indoorCount(bot, 'arrow')}/${SAFE_STOCK.arrow}, sword ${indoorCount(bot, 'sword')}, shield ${indoorCount(bot, 'shield')})`)
   return put.reduce((a, [, m]) => a + m, 0)
 }
-async function depositAll (bot, { keep = depositKeepOf } = {}) {
+async function depositAll (bot, { keep = depositKeepOf, shouldStop = undefined } = {}) {
   const want = () => inv.items(bot).filter(i => i.count > 0 && inv.count(bot, i.name) > keep(bot, i))
   await topUpSafeStock(bot, keep).catch(e => log('base', `safehouse stock top-up threw: ${e.message}`))
-  let rounds = 0; const skipped = new Set(); let depErr = null
+  let rounds = 0; const skipped = new Set(); let depErr = null; let walkedHome = false
   while (want().length && rounds++ < 6) {
     let target = knownChests(bot).find(p => !skipped.has(key(p)) && (() => { const c = chestCache()[key(p)]; return !c || c.free > 2 })())
     // (a new chest only when every chest here was read FULL: one that merely would not open is no reason - a new chest a
@@ -538,6 +553,17 @@ async function depositAll (bot, { keep = depositKeepOf } = {}) {
     if ((!target || world.dist3(target, bot.entity.position) > 48) && skipped.size) {
       log('base', `the chest${skipped.size > 1 ? 's' : ''} at ${[...skipped].join(' / ')} won't open - the deposit waits (${want().reduce((n, i) => n + i.count, 0)} items)`)
       return false
+    }
+    // (THE CHESTS ARE AT HOME: a walk, never a new chest out here. From the cow pen, 61 off, the haul with no free slot
+    //  sent the bot 88 blocks out to fell two trees for a chest it could not craft - 90s of the morning, the andesite trip 45 for 70,
+    //  2026-12-23 05:12; from the mine the same at 02:51. The walk not made: the haul stays in the pack.
+    //  And home first with every one of them full, or a lone chest elsewhere the nearest with room: a new one is set at home anyway, and its
+    //  wood is in the bank there; audit)
+    const h = home()
+    if (!walkedHome && h && (!target || world.dist3(target, bot.entity.position) > 48) && distHome(bot) > 6 && distHome(bot) < BANK_HOME && knownChests(bot).some(p => world.dist3(p, h) <= 44)) {
+      walkedHome = true; const r = await goHome(bot, { shouldStop })
+      if (!r || !r.ok) { log('base', `couldn't get home to deposit (${r ? r.why : '?'})`); return false }
+      continue
     }
     if (!target || world.dist3(target, bot.entity.position) > 48) {
       const placed = await placeChest(bot)
@@ -618,13 +644,16 @@ async function tossJunk (bot) {
 
 async function makeRoom (bot, slots = 3) {
   if (inv.freeSlots(bot) >= slots) return true
-  await tossJunk(bot)
-  if (inv.freeSlots(bot) >= slots) return true
+  // (WHAT IS THROWN DOWN BY THE DOOR COMES BACK with the first steps over it: three junk items tossed for the hides' three slots, all three picked up
+  //  again on the way out, none culled at the pen and the same three tossed after it, 2026-12-23 09:29. With the chests at hand the room is made there)
+  const f0 = inv.freeSlots(bot); await tossJunk(bot); const back = Math.max(0, inv.freeSlots(bot) - f0)
+  const atHome = distHome(bot) < 48 && knownChests(bot).length > 0
+  if (inv.freeSlots(bot) - (atHome ? back : 0) >= slots) return true
   if (distHome(bot) < 48) {
     await depositAll(bot)
     // (still short: the window's blocks go too, only the kit and the band's waited items stay - they come back with the next
     //  withdraw; a pack full of window blocks freed nothing; audit)
-    if (inv.freeSlots(bot) < slots && keepHook) await depositAll(bot, { keep: (b, i) => { let w = false; try { w = keepHook(i) === Infinity } catch {} return w ? Infinity : keepCount(b, i) } })
+    if (inv.freeSlots(bot) - (atHome ? back : 0) < slots && keepHook) await depositAll(bot, { keep: (b, i) => { let w = false; try { w = keepHook(i) === Infinity } catch {} return w ? Infinity : keepCount(b, i) } })
     return inv.freeSlots(bot) >= slots
   }
   return false
@@ -663,4 +692,4 @@ async function roomToCraft (bot, keep = new Set()) {
   return inv.freeSlots(bot) > 0
 }
 
-module.exports = { WITHDRAW_WALK, chestWithinWalk, SPARE_KIT, buildNeedOf, toolsKept, depositByWear, withdrawPlan, roomPlan, home, setHome, distHome, withdraw, withdrawMany, depositItem, depositAll, setDepositKeep, depositKeepOf, depositHaul, goHome, tossJunk, makeRoom, roomToCraft, bankCount, bankCounts, knownChests, placeChest, notePlacedChest, ourChest, openChest, keepCount }
+module.exports = { WITHDRAW_WALK, BANK_HOME, chestWithinWalk, SPARE_KIT, buildNeedOf, toolsKept, depositByWear, withdrawPlan, roomPlan, home, setHome, distHome, withdraw, withdrawMany, depositItem, depositAll, setDepositKeep, depositKeepOf, depositHaul, goHome, tossJunk, makeRoom, roomToCraft, bankCount, bankCounts, knownChests, placeChest, notePlacedChest, ourChest, openChest, keepCount }

@@ -183,6 +183,17 @@ async function readSponge (file, version) {
 // blocks that need a block under them (a lantern standing, a candle, a pot)
 const STANDS_ON_RE = /(?<!jack_o_|sea_)lantern$|candles?$|^torch$|_torch$|_carpet$|^flower_pot$|^potted_|_pressure_plate$|rail$|_sapling$|_banner$|^(oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|pale_oak|bamboo)_sign$/
 
+const OPPOSITE = { north: 'south', south: 'north', east: 'west', west: 'east' }
+// the underside of this block holds something hung from its middle (vanilla: the face covers 7/16 to 9/16 both ways)
+function holdsMiddle (Block, md, name, props) {
+  const d = md.blocksByName[name]; if (!d) return false
+  if (/_leaves$|_fence_gate$/.test(name)) return false // (solid to a body, and vanilla hangs nothing from either; audit)
+  const def = Block.fromStateId(d.defaultState, 0).getProperties()
+  const own = {}; for (const [k, v] of Object.entries(props || {})) if (k in def) own[k] = v === 'true' ? true : v === 'false' ? false : v
+  const shapes = Block.fromProperties(name, Object.assign({}, def, own), 0).shapes || []
+  return shapes.some(s => s[1] <= 0 && s[0] <= 7 / 16 && s[2] <= 7 / 16 && s[3] >= 9 / 16 && s[5] >= 9 / 16)
+}
+
 // ---- load ------------------------------------------------------------------------------------------------
 // one conversion per file version: the build command read the castle twice on the body's event loop (for its centre,
 // then for the job) - 14-42k cells each time (2026-09-27, the GUI audit)
@@ -239,7 +250,13 @@ async function load (name, version, { log = () => {}, prefs = null } = {}) {
     if (to !== c.name) { const k = c.name + '->' + to; report.substituted[k] = (report.substituted[k] || 0) + 1 }
     // a lantern standing in for something hung on a wall or ceiling (a bell) hangs from the block above when nothing is
     // under it (the castle's bell-lantern floated in the air, 2026-09-27)
-    if (/^(?!jack_o_)(\w+_)?lantern$/.test(to) && !/lantern$/.test(c.name) && !g.at(x, y - 1, z) && g.at(x, y + 1, z)) c.props = Object.assign({}, c.props, { hanging: 'true' })
+    // (ONLY WHERE THE BLOCK ABOVE HOLDS ONE: a lantern hangs from the middle of a face, and an upside-down stair's underside covers half of it - the server refused the
+    //  castle's bell-lantern under one at every try, 36s of an evening the last time, 2026-12-23. A bell on a wall is a torch on that wall then: its facing is into the wall, a torch's out of it)
+    if (/^(?!jack_o_)(\w+_)?lantern$/.test(to) && !/lantern$/.test(c.name) && !g.at(x, y - 1, z) && g.at(x, y + 1, z)) {
+      const up = g.at(x, y + 1, z); const un = resolve(up.name, md, planner, memo)
+      const out = /^(single|double)_wall$/.test(c.props.attachment || '') && OPPOSITE[c.props.facing]
+      if (out && !(un && holdsMiddle(Block, md, un, up.props))) { report.substituted[`${c.name}->wall_torch`] = (report.substituted[`${c.name}->wall_torch`] || 0) + 1; const k = c.name + '->' + to; if (!--report.substituted[k]) delete report.substituted[k]; to = 'wall_torch'; c = { name: c.name, props: { facing: out } } } else c.props = Object.assign({}, c.props, { hanging: 'true' })
+    }
     const ck = to + JSON.stringify(c.props)
     let i = stateOf.get(ck)
     if (i == null) {

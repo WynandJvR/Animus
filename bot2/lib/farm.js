@@ -260,21 +260,25 @@ async function establish (bot, ctx = {}) {
 function canHydrate (bot) {
   const f = farm()
   if (!f || f.water || !f.cells.length) return false
+  return canWater(bot)
+}
+function canWater (bot) {
   const b = require('./base')
   const iron = inv.count(bot, 'iron_ingot') + b.bankCount('iron_ingot')
   // (iron still sitting in a furnace's output is collected by hydrate itself; it needs the ingots known)
-  return inv.has(bot, 'water_bucket') || inv.has(bot, 'bucket') || b.bankCount('bucket') > 0 || iron >= 3
+  return inv.has(bot, 'water_bucket') || inv.has(bot, 'bucket') || b.bankCount('bucket') > 0 || b.bankCount('water_bucket') > 0 || iron >= 3
 }
-async function hydrate (bot, ctx = {}) {
-  const f = farm()
-  if (!f || f.water) return false
+// A FULL BUCKET IN THE PACK, one place: one made or drawn, filled at still wild water from dry ground (the wheat's water, the
+// cane bed's - canefarm.js)
+async function waterInHand (bot, ctx = {}) {
   const base = require('./base')
+  if (!inv.has(bot, 'water_bucket') && base.bankCount('water_bucket') > 0) await base.withdraw(bot, 'water_bucket', 1).catch(() => 0)
   if (!inv.has(bot, 'water_bucket')) {
     if (!inv.has(bot, 'bucket')) {
       await require('./smelt').collectFurnaces(bot).catch(() => 0)
       if (base.bankCount('bucket') > 0) await base.withdraw(bot, 'bucket', 1).catch(() => 0)
       if (!inv.has(bot, 'bucket') && inv.count(bot, 'iron_ingot') + base.bankCount('iron_ingot') >= 3) await craft().ensure(bot, 'bucket', 1, ctx)
-      if (!inv.has(bot, 'bucket')) { log('farm', 'no bucket for watering the farm (needs 3 iron)'); return false }
+      if (!inv.has(bot, 'bucket')) { log('farm', 'no bucket for the water (needs 3 iron)'); return false }
     }
     // still water: a source block (level 0) that is not in a zone
     const home = mem.get().home
@@ -283,20 +287,34 @@ async function hydrate (bot, ctx = {}) {
     const edgeOf = w => {
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) for (const dy of [1, 0]) {
         const x = w.position.x + dx; const y = w.position.y + dy; const z = w.position.z + dz
-        if (world.standable(bot, x, y, z) && !world.isWaterBlock(world.at(bot, x, y - 1, z)) && !move.inZone({ x, y, z })) return { x, y, z }
+        // (the bank under the open sky as the water is: a pool's edge under an overhang, 28 blocks of rock over it, was the
+        //  nearest there was - no walk goes there, and the cane bed had no water with a pond in sight, 2026-12-23)
+        // (move.buried is the walk's own verdict, 90 up; openSky looks 20 up - a hall's roof over that reads as sky)
+        if (world.standable(bot, x, y, z) && !world.isWaterBlock(world.at(bot, x, y - 1, z)) && !move.inZone({ x, y, z }) && world.openSky(bot, { x, y, z }, { throughTrees: true }) && !move.buried(bot, { x, y, z })) return { x, y, z }
       }
       return null
     }
-    const srcs = await world.scanBlocks(bot, /^water$/, { maxDistance: world.sightReach(bot), count: 12, point: home ? new Vec3(home.x, home.y, home.z) : undefined, filter: b => { try { if (Number(b.getProperties().level) !== 0 || move.inZone(b.position)) return false; const up = world.at(bot, b.position.x, b.position.y + 1, b.position.z); return !!up && world.isAirish(up) && world.openSky(bot, b.position) && !!edgeOf(b) } catch { return false } } })
+    const srcs = await world.scanBlocks(bot, /^water$/, { maxDistance: world.sightReach(bot), count: 48, point: home ? new Vec3(home.x, home.y, home.z) : undefined, filter: b => { try { if (Number(b.getProperties().level) !== 0 || move.inZone(b.position)) return false; const up = world.at(bot, b.position.x, b.position.y + 1, b.position.z); return !!up && world.isAirish(up) && world.openSky(bot, b.position) && !!edgeOf(b) } catch { return false } } })
     // fill it from dry land at the edge - never by wading in (that pond has drowned the bot once)
-    let src = null; let land = null
-    for (const w of srcs) { const e = edgeOf(w); if (e) { src = w; land = e; break } }
-    if (!src) { log('farm', 'no still water with dry ground beside it to fill a bucket from'); return false }
-    const r = await move.travel(bot, land, { range: 1, shouldStop: ctx.shouldStop, label: 'to water edge' })
-    if (!r.ok && world.dist3(bot.entity.position, land) > 1.5) return false
+    // (one no walk gets to is not the only water: the next, another pool's - three at most)
+    let src = null; const tried = []
+    for (const w of srcs) {
+      const land = tried.length < 3 && !tried.some(q => world.dist2(q, w.position) < 16) && !(ctx.shouldStop && ctx.shouldStop()) ? edgeOf(w) : null
+      if (!land) continue
+      const r = await move.travel(bot, land, { range: 1, shouldStop: ctx.shouldStop, label: 'to water edge' })
+      if (r.ok || world.dist3(bot.entity.position, land) <= 1.5) { src = w; break }
+      tried.push(w.position)
+    }
+    if (!src) { log('farm', tried.length ? `no walk to the water at ${tried.map(q => move.fmt(q)).join(' or ')}` : 'no still water with dry ground beside it to fill a bucket from'); return false }
     // (act.fill: the one bucket fill, verified by the pack - reach is 4.4, so from the edge without wading)
     if (!await act.fill(bot, src.position, { noWalk: true })) { log('farm', `the bucket did not fill at ${move.fmt(src.position)}`); return false }
   }
+  return true
+}
+async function hydrate (bot, ctx = {}) {
+  const f = farm()
+  if (!f || f.water) return false
+  if (!await waterInHand(bot, ctx)) return false
   // the plot's middle cell
   const cx = f.cells.reduce((s, c) => s + c.x, 0) / f.cells.length; const cz = f.cells.reduce((s, c) => s + c.z, 0) / f.cells.length
   const mid = f.cells.slice().sort((a, b) => Math.hypot(a.x - cx, a.z - cz) - Math.hypot(b.x - cx, b.z - cz))[0]
@@ -518,10 +536,11 @@ async function harvest (bot, ctx = {}) {
     await act.collectDrops(bot, { radius: 4, maxMs: 1500 })
   }
   await act.collectDrops(bot, { radius: 8, maxMs: 6000 })
-  const bread = Math.floor(inv.count(bot, 'wheat') / 3)
+  // (keepWheat: what the cattle eat - baked to the last sheaf, the herd bred on the bank's old wheat and then stood still)
+  const bread = Math.floor(Math.max(0, inv.count(bot, 'wheat') - (ctx.keepWheat || 0)) / 3)
   if (bread > 0) await craft().ensure(bot, 'bread', inv.count(bot, 'bread') + bread, { noWithdraw: true })
   log('farm', `harvested ${got} wheat plants -> bread ${inv.count(bot, 'bread')}`)
   return got > 0
 }
 
-module.exports = { area, farm, farmIsHome, farmHome, establish, harvest, ripeCount, unplantedCount, findPlot, canHydrate, hydrate, waterNeedsFixing, fixWater, widen, fullPlot, farmLevel, level, levelWork }
+module.exports = { useBucketAt, canWater, waterInHand, isSource, area, farm, farmIsHome, farmHome, establish, harvest, ripeCount, unplantedCount, findPlot, canHydrate, hydrate, waterNeedsFixing, fixWater, widen, fullPlot, farmLevel, level, levelWork }

@@ -3,6 +3,7 @@
 // built per call from two switches (dig, place) plus the protected zones. Arrival is VERIFIED
 // with goal.isEnd (pathfinder's own goto resolves "success" on an empty path).
 const { Movements, goals } = require('mineflayer-pathfinder')
+const landLay = require('./lay')
 const world = require('./world')
 const { log } = require('./log')
 const control = require('./control')
@@ -23,6 +24,7 @@ let pathErrors = 0; let pathErrSaid = 0
 const changedAt = new Map(); let changedEpoch = 0
 function bindBot (b) {
   botRef = b
+  try { if (b.pathfinder) b.pathfinder.hurried = () => !!reflexActive() } catch {} // (a body under a reflex takes the planner's half answer - patch-mc262.js)
   try { b.on('path_reset', () => { pathGen++ }) } catch {}
   try { b.on('chunkColumnUnload', () => { changedEpoch++ }) } catch {} // (cells the world dropped: the cache with them; audit)
   try { b.on('blockUpdate', (o, n) => { const q = (n && n.position) || (o && o.position); if (!q) return; if (changedAt.size > 20000) { changedAt.clear(); changedEpoch++ } changedAt.set(q.x + ',' + q.y + ',' + q.z, performance.now()) }) } catch {}
@@ -49,11 +51,13 @@ function setZones (label, boxes) {
 // plaza, and a zone that starts at the build's floor never saw it (2026-09-27; the audit: one rule, not per caller)
 function underBuild (p) {
   let j = null; try { j = require('./build').getJob() } catch {}
-  if (!j || !j.box || !p) return false
+  if (!p) return false
+  // (and what a finished one stands on: memory's places, build.registerBuilt)
+  const boxes = (require('./memory').get().buildPlaces || []).concat(j && j.box ? [j.box] : [])
   // (BELOW its floor - above it the build zone itself rules - and never another zone's ground: the safehouse and the farm
   //  stand within 8 of this castle's edge, and their own work must go on)
-  if (!(p.x >= j.box.x1 - 8 && p.x <= j.box.x2 + 8 && p.z >= j.box.z1 - 8 && p.z <= j.box.z2 + 8 && p.y < j.box.y1)) return false
-  const z = inZone(p, 1); return !z || z.label === 'build'
+  if (!boxes.some(b => p.x >= b.x1 - 8 && p.x <= b.x2 + 8 && p.z >= b.z1 - 8 && p.z <= b.z2 + 8 && p.y < b.y1)) return false
+  const z = inZone(p, 1); return !z || z.label === 'build' || z.label === 'built'
 }
 // UNDER THE BUILD'S FLOOR - THE HOLLOW: below the base, inside the footprint, in a column the build's floor goes over - a
 // cell of the blueprint at the base layer or the one over it. ONE reading for every walk rule that means "the hollow": the
@@ -156,7 +160,8 @@ let doorIds = null
 //            100 cut-off). On by default: at weight 40 the walk home from a clay bank still took the line under the
 //            river, the air reflex took the body, and at night the bot drowned there (2026-09-22). A walk that must
 //            dive says so (false) - none does today.
-function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint = true, dryHead = true, placeCost = 10, edgeCost = 0, spare = null } = {}) {
+function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint = true, dryHead = true, placeCost = 10, edgeCost = 0, spare = null, keepOut = null } = {}) {
+  try { require('./inventory').planTools(bot) } catch (e) { log('move', 'planTools threw: ' + e.message) } // (the planner digs with the stone pickaxe what stone takes: inv.workPick)
   // (the drop under a cell, once per plan: the step callbacks asked ~100 uncached blockAt per expanded node - audit #24)
   const drops = new Map(); let dropGen = pathGen
   const dropAt = (x, y, z, lim) => { if (dropGen !== pathGen || drops.size > 20000) { drops.clear(); dropGen = pathGen } const key = x + ',' + y + ',' + z + ',' + (lim || ''); let v = drops.get(key); if (v === undefined) { v = world.dropAt(bot, x, y, z, lim); drops.set(key, v) } return v }
@@ -234,6 +239,11 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
     //  the walk stood against the trapdoor rail - the edge rule is what both lacked)
     // (and one over a ladder, facing as it does, is climbed: world.climbableTrapdoor - the shaft's hatch left open)
     else if (b && b.physical && world.isOpenTrapdoor(b)) { b.safe = true; b.physical = false; b.replaceable = false; b.height = pos.y + dy; if (world.climbableTrapdoor(b, getBlock0(pos, dx, dy - 1, dz))) b.climbable = true }
+    // (an OPEN FENCE GATE is neither: no box at all. The plugin knows its fences by each kind's first state - a gate's is the open one, with no box - so no gate
+    //  is a fence to it: an open one was a floor to walk over, and in the way a block to dig, or a wall where it is ours to keep; audit)
+    // (a BIG DRIPLEAF is no floor and no way through: it tips under the body - world.DANGER_FLOOR_RE, the walk model's word on it)
+    else if (b && b.name === 'big_dripleaf') { b.safe = false; b.physical = false; b.replaceable = false; b.height = pos.y + dy }
+    else if (b && b.openable && b.shapes && !b.shapes.length) { b.safe = true; b.physical = false; b.replaceable = false; b.height = pos.y + dy }
     return b
   }
   m.exclusionAreasStep.push(block => (block && doorIds.has(block.type)) ? 4 : 0)
@@ -249,7 +259,8 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
   //  open: the castle's grill is campfire rows between one-wide slab rows, the fires' tops 0.06 under the slabs' - a row
   //  read as beside nothing, 2026-11-14)
   const hotNear = new Map(); let hotGen = pathGen
-  const hotIs = (x, y, z) => { const b = world.at(bot, x, y, z); return !!b && world.HOT_RE.test(b.name) }
+  // (LAVA beside a stand burns as they do, and runs: a way along its edge put the body's shoulder in it, 2026-12-24 03:44)
+  const hotIs = (x, y, z) => { const b = world.at(bot, x, y, z); return !!b && (world.HOT_RE.test(b.name) || world.isLavaBlock(b)) }
   const hotCost = (x, y, z) => {
     if (hotGen !== pathGen || hotNear.size > 20000) { hotNear.clear(); hotGen = pathGen }
     const key = x + ',' + y + ',' + z
@@ -295,8 +306,29 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
     }
     return false
   }
+  // THE CELL THE BODY IS IN MAY BE A WALL'S: on the lip outside a parapet, or pressed to a window's fence, the body's middle is over the cell the wall stands in, and the plan
+  //  began there as if it were open on every side - its first step straight through a block a jump does not clear. Asked anew it was the same step: "stuck x3 ... 298 replans"
+  //  24 blocks from the bed, 2026-12-24 21:46. The sides of its own cell the body cannot leave it by are no first step; asked of that one cell, of the body as it stands
+  const HALF = 0.28 // (a hair under the body's 0.3: what it leans on is not in its way)
+  const shutIn = (node, mv) => {
+    const p = bot.entity.position
+    if (node.x !== Math.floor(p.x) || node.z !== Math.floor(p.z) || Math.abs(node.y - p.y) > 1) return false
+    const up = p.y + (mv.y > node.y ? 1.25 : 0.6); const head = Math.max(p.y, mv.y) + 1.8
+    for (const y of [Math.floor(p.y), Math.floor(p.y) + 1]) {
+      const b = world.at(bot, node.x, y, node.z)
+      if (!b || b.boundingBox !== 'block' || b.openable || b.climbable || b.name === 'ladder') continue // (a door, a gate, a hatch: opened, or an edge of its own - above)
+      for (const s of b.shapes || []) {
+        if (y + s[4] <= up || y + s[1] >= head) continue
+        const hits = (x, z) => x + HALF > node.x + s[0] && x - HALF < node.x + s[3] && z + HALF > node.z + s[2] && z - HALF < node.z + s[5]
+        if (hits(p.x, p.z)) continue // (in it already: no verdict)
+        for (let i = 1; i <= 8; i++) if (hits(p.x + (mv.x + 0.5 - p.x) * i / 8, p.z + (mv.z + 0.5 - p.z) * i / 8)) return true
+      }
+    }
+    return false
+  }
   const nb0 = m.getNeighbors.bind(m)
   m.getNeighbors = node => nb0(node).filter(mv => {
+    if (shutIn(node, mv)) return false
     // NEVER A MOVE THAT ENDS ON A STAND THAT BURNS (hotCost 101 - world.burnsAt, the hot reflex's own reading): the price of
     // 100 was a price - a step forward onto a campfire cost 101 and was taken whenever the way round was longer, a drop
     // onto one was not priced at all, and a walk that found no way ended its partial path on the fire nearest the goal. The
@@ -313,12 +345,34 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
     for (let i = 0; i < n; i++) if (edgeShut(node.x + sx * i, node.z + sz * i, sx, sz, y0, y1)) return false
     return true
   })
+  // A LADDER IS CLIMBED PAST AN ANIMAL: the plugin's step up is no step at all with an entity in the cell - its rule for a block to be PLACED
+  // there, asked of a climb too. A chicken in the tower's ladder shaft made the only way up "noPath": eleven crossings of the shaft's door
+  // and 45s, 2026-12-23 06:07. A body pushes through it; the cell costs what an entity costs on any other step
+  const up0 = m.getMoveUp.bind(m)
+  m.getMoveUp = (node, neighbors) => {
+    const n = m.getNumEntitiesAt(node, 0, 0, 0) // (first: a look-up, where the block is a read of the world, and this is asked at every node)
+    if (!n || !m.getBlock(node, 0, 0, 0).climbable) return up0(node, neighbors)
+    const from = neighbors.length; const count = m.getNumEntitiesAt
+    m.getNumEntitiesAt = (p, dx, dy, dz) => p === node && !dx && !dy && !dz ? 0 : count.call(m, p, dx, dy, dz) // (this cell alone: what stands on a block to be dug over it still counts)
+    try { up0(node, neighbors) } finally { m.getNumEntitiesAt = count }
+    for (let i = from; i < neighbors.length; i++) neighbors[i].cost += n * m.entityCost
+  }
   const diag0 = m.getMoveDiagonal.bind(m)
   // (nor past a block that hurts to touch in either cell it sweeps, at the feet or the head: a lit campfire is slab-high -
   //  the body clipped its corner on a diagonal between two of the castle's, stepped up onto it and burned to death,
   //  2026-09-30; audit)
-  const touchHurts = (x, y, z) => [0, 1].some(dy => { const b = world.at(bot, x, y + dy, z); return !!b && world.CONTACT_HURT_RE.test(b.name) })
+  const touchHurts = (x, y, z) => [0, 1].some(dy => { const b = world.at(bot, x, y + dy, z); return !!b && (world.CONTACT_HURT_RE.test(b.name) || world.isLavaBlock(b)) }) // (lava too: the plugin prices a diagonal by the cheaper of its two sides, so one past a lava corner was free, and the body goes through it; audit)
+  // (NOR INTO A VINE WITH THE OTHER CORNER SHUT: the body slides along the shut one, and rubbing against a block with the feet in a vine or on a ladder it climbs - four blocks up instead of one
+  //  step on, back down, and the same step again: 115s at one hanging vine beside a tree, 2026-12-25. The two straight steps remain)
+  const grips = (x, y, z) => world.climbableAt(bot, x, y, z)
+  const rubs = (node, dir) => {
+    const y = node.y + (m.getBlock(node, dir.x, 0, dir.z).physical ? 1 : 0)
+    const shut = (x, z) => [0, 1].some(dy => m.getBlock({ x, y: y + dy, z }, 0, 0, 0).physical)
+    if (!shut(node.x, node.z + dir.z) && !shut(node.x + dir.x, node.z)) return false
+    return [node.y, y].some(h => grips(node.x, h, node.z) || grips(node.x, h, node.z + dir.z) || grips(node.x + dir.x, h, node.z) || grips(node.x + dir.x, h, node.z + dir.z)) || grips(node.x + dir.x, node.y - 1, node.z + dir.z)
+  }
   m.getMoveDiagonal = (node, dir, neighbors) => {
+    if (rubs(node, dir)) return
     if (hurtsAt(node.x, node.y, node.z + dir.z) || hurtsAt(node.x + dir.x, node.y, node.z)) return
     if (touchHurts(node.x, node.y, node.z + dir.z) || touchHurts(node.x + dir.x, node.y, node.z)) return
     return diag0(node, dir, neighbors)
@@ -393,7 +447,7 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
     //  column's, and the planner asks every cell of a move: feet and head, the head room over the start for a jump, the
     //  cell dropped through - 40 each, and its forward step asks the feet cell twice. A flat step cost 121, a step up or
     //  down as much: every move past the planner's 100, the slope under the castle's south overhang a place no leg could
-    //  cross - "noPath on the leg to -2264,111,-613 from -2265,111,-614, 0.7b short", five minutes and no block placed,
+    //  cross - "noPath on the leg to x,y,z from x,y,z, 0.7b short", five minutes and no block placed,
     //  2026-11-15 00:41-00:46. Dear, as written - never a wall)
     { const u = world.at(bot, p.x, p.y - 1, p.z); if (!u || world.isAirish(u)) return 0 }
     if (hollowGen !== pathGen || hollow.size > 20000) { hollow.clear(); hollowGen = pathGen }
@@ -455,9 +509,18 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
   // (the farm never needs the planner's stepping stones or tunnels: the farm tasks' own walks paved the crops with
   //  dirt and cobble to cross them - a stepping stone cost 2 against 25 a step on farmland - and the levelling took
   //  them away again, 3-7 fixes a minute, 2026-09-26. Placing and digging there is refused for every walk.)
-  m.exclusionAreasBreak.push(block => { if (!block || !block.position) return 0; const z = inZone(block.position); return z && z.label === 'farm' ? 101 : (z && !allowed.has(z.label)) ? 100 : 0 })
+  // (THE CANE BED THE SAME: its own tasks dig and plant by hand. A walk from inside it had the zone's leave - 'here' is always allowed - and
+  //  the pickup of a cut stalk took the feet of two others and left dirt in their places, 2 of 3 stalks gone, 2026-12-23 04:28)
+  const grownZone = z => !!z && /^(farm|cane)$/.test(z.label)
+  m.exclusionAreasBreak.push(block => { if (!block || !block.position) return 0; const z = inZone(block.position); return grownZone(z) ? 101 : (z && !allowed.has(z.label)) ? 100 : 0 })
   m.exclusionAreasBreak.push(block => isProtected(block, 'walk') ? 100 : 0)
   m.exclusionAreasBreak.push(block => (block && block.position && !allowed.has('build') && underBuild(block.position)) ? 100 : 0) // (under the build: the builder's own digs only)
+  // (THE GROUND ROUND A BUILD THAT STANDS IS WALKED, NOT DUG, whoever's walk has leave there: the rule was the builder's own walks' alone (goSite), and the step up to a block just out of reach - act.place's,
+  //  act.dig's - went through the hillside: of 842 such steps round a tower 105 dug there (the finish filled 20 holes and had 2 new ones at once, by whose hand no line said, 2026-12-25). Dear, not shut: where there is no other way the bot is not to stand there for good. On the STEP: earth in the way of one is dug, and a price
+  //  on the break the plugin only reads as yes or no, 100 or under. FIFTEEN: the plugin adds it up over a step's
+  //  blocks and drops a step past 100: at 40 no step through three of them is left, at 15 one through earth, or stone with a pickaxe, is. It turns the same 105 walks away.
+  //  Rock with no pickaxe costs 47 by hand as it is, two of them nearly the hundred: nothing on top there, or a body in a pit of it has no way out; audit)
+  { const bld = require('./build'); if (dig && allowed.has('build') && bld.handedOver && bld.handedOver()) { const pick = !!require('./inventory').bestTool(bot, 'pickaxe', 1); m.exclusionAreasStep.push(block => { if (!bld.siteGround(block) || !block.position || (!pick && !/dirt|grass|podzol|mycelium|mud|clay|sand$|gravel|moss/.test(block.name))) return 0; const z = inZone(block.position); return z && z.label === 'build' ? 15 : 0 }) } }
   // never a stepping stone on a chest's lid: it shuts the chest (audit R6, 2026-09-27)
   const lids = new Set((require('./memory').get().chests || []).map(c => `${c.x},${c.y + 1},${c.z}`))
   m.exclusionAreasPlace.push(block => (block && block.position && lids.has(`${block.position.x},${block.position.y},${block.position.z}`)) ? 100 : 0)
@@ -470,7 +533,7 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
   m.exclusionAreasPlace.push(block => { if (!block || !block.position) return 0; try { return require('./build').walkProtected(block.position) ? 100 : 0 } catch { return 0 } })
   m.exclusionAreasPlace.push(block => {
     if (!block || !block.position) return 0
-    const z = inZone(block.position); if (z && z.label === 'farm') return 101; if (z && !allowed.has(z.label)) return 100
+    const z = inZone(block.position); if (grownZone(z)) return 101; if (z && !allowed.has(z.label)) return 100
     if (world.isWaterBlock(block)) return 100 // never build causeways into water
     // never a block with a fall under it that hurts: a player does not lay a one-wide bridge out into the air to reach
     // ground below a cliff. The planner, held to SAFE_DROP steps down, bridged 31 blocks north off the plaza at y124,
@@ -490,6 +553,10 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
     const p = block.position; const t = refusedNodes.get(p.x + ',' + p.y + ',' + p.z)
     return t && Date.now() < t ? 100 : 0
   })
+  // (keepOut: [{x, y, z, r}] - ground this walk stays off altogether: a mob spawner's own reach. One the body stands in already is no wall to it -
+  //  but never nearer to it than now: a block inside its rim, the walk was free to go through the spawner itself; audit)
+  //  only a body INSIDE it already has it drawn in: drawn in from just outside too, every new plan let the walk a block nearer, 17 to 13.5 in four; audit)
+  { const at = world.feetPos(bot); const outs = (keepOut || []).map(q => { const d = world.dist3(q, at); return { x: q.x, y: q.y, z: q.z, r: d > q.r ? q.r : d - 1 } }).filter(q => q.r > 0); if (outs.length) m.exclusionAreasStep.push(block => (block && block.position && outs.some(q => world.dist3(q, block.position) <= q.r)) ? 101 : 0) }
   // Swimming along a surface is fine (the feet in the top water cell, the head in air); a path node with the HEAD
   // under water is how bots drown.
   m.exclusionAreasStep.push(block => {
@@ -517,7 +584,7 @@ function movementsFor (bot, { dig = true, place = true, allowZones = [], sprint 
   // A player walks round a paddock: a walk through the sheep pen opens its gate on the way (the planner opens fence gates)
   // and never shuts it - the flock walks out. Dear, not refused: from inside, the way out is still a way (the pen's own
   // walks pass allowZones 'pen'; a walk that starts inside has the zone allowed by goTo)
-  m.exclusionAreasStep.push(block => { if (!block || !block.position || allowed.has('pen')) return 0; const z = inZone(block.position); return z && z.label === 'pen' ? 50 : 0 })
+  m.exclusionAreasStep.push(block => { if (!block || !block.position) return 0; const z = inZone(block.position); return z && /pen$/.test(z.label) && !allowed.has(z.label) ? 50 : 0 })
   // A player walks round a field: stepping down onto farmland tramples it back to dirt. The plot sat a block below
   // the path from the safehouse to the furnaces and every trip undid the planting - "4/20 cells planted (1 just
   // now)" every two minutes for an hour (2026-09-23).
@@ -569,13 +636,13 @@ function closedDoorAt (bot) {
   }
   return null
 }
-function runGoal (bot, goal, { timeoutMs, stuckMs, movements }) {
+function runGoal (bot, goal, { timeoutMs, stuckMs, movements, stop = null }) { // (stop: asked on the way - a long leg's caller; goToInner2)
   try { require('./reflex').resetPlannedPath() } catch {} // (this walk's own path only: a stale one read as "a door on the way"; audit)
   const cancelled = control.token()
   return new Promise(resolve => {
     let done = false
     let best = goalDistance(bot, goal)
-    let bestAt = Date.now()
+    let bestAt = Date.now(); let restBest = Infinity; let thought = 0
     let noPaths = 0
     const started = Date.now()
     let visited = null // (the planner's search size on a noPath: small = we are shut in, large = the goal is out of reach)
@@ -596,7 +663,9 @@ function runGoal (bot, goal, { timeoutMs, stuckMs, movements }) {
       bot.removeListener('path_update', onPath)
       bot.removeListener('death', onDeath)
       bot.removeListener('path_reset', onReset)
-      if (!ok || why !== 'reached') stopMoving(bot)
+      // (ONLY A WALK THAT IS STILL OURS: a reflex took the body and set its own goal, and this end, a quarter second later, cleared that one - "running for the
+      //  safehouse 8b off" under four crossbows stood where it began, gave up after 2s, and the bot died there, 2026-12-23 15:04)
+      if ((!ok || why !== 'reached') && !(reflexActive() && bot.pathfinder.goal && bot.pathfinder.goal !== goal)) stopMoving(bot)
       resolve(visited != null && why === 'noPath' ? { ok, why, visited } : snap ? { ok, why, snap } : { ok, why })
     }
     const onReached = () => { if (arrived(bot, goal)) finish(true, 'reached') }
@@ -605,6 +674,7 @@ function runGoal (bot, goal, { timeoutMs, stuckMs, movements }) {
     // tell "no way there" from "the body could not" (2026-10-02). Only a search cut short (partial) walks on; noPaths kept
     // for the empty-path case it always handled
     const onPath = r => {
+      if (bot.pathfinder.goal !== goal) return // (another's search: a chase with no way to its pillager was this walk's "no path", a verdict on a goal never asked for; audit)
       if (r.status === 'noPath') {
         visited = r.visitedNodes != null ? r.visitedNodes : null
         if (!arrived(bot, goal) && (r.path.length > 0 || ++noPaths >= 3)) finish(false, 'noPath')
@@ -613,23 +683,32 @@ function runGoal (bot, goal, { timeoutMs, stuckMs, movements }) {
         //  The three-empty-answers verdict above asks for itself: the same goal again, a moment on)
         else if (!r.path.length && !done) setTimeout(() => { if (!done && !arrived(bot, goal) && !cancelled() && !reflexActive() && bot.pathfinder.goal === goal) { try { bot.pathfinder.setGoal(goal) } catch {} } }, 400) // (only while the goal is still ours: a reflex's flight cleared it; audit)
       } else if (r.path.length) noPaths = 0
+      // (CUT SHORT BY ITS CLOCK AND LEADING NO NEARER is an answer too: the same search from the same cell gives it again. Asked anew every 8s, a scaffold piece on the roof with no way
+      //  to it - none in 70s of search - cost 29-36s of standing a walk, 2026-12-24 20:29; before, a quick noPath or 13s. An answer that does lead nearer is walked, and asked anew from there)
+      if (r.status === 'timeout' && !done && !arrived(bot, goal) && !leadsNearer(r.path)) { visited = r.visitedNodes != null ? r.visitedNodes : null; finish(false, 'noPath') }
       replans++; lastStatus = r.status; lastLen = r.path.length
       if (r.visitedNodes != null) { lastVisited = r.visitedNodes; lastMs = r.time != null ? Math.round(r.time) : null; statusSeen[r.status] = (statusSeen[r.status] || 0) + 1 }
     }
+    const leadsNearer = path => { const e = path[path.length - 1]; try { return !!e && goal.heuristic({ x: Math.floor(e.x), y: Math.floor(e.y + 0.01), z: Math.floor(e.z) }) <= goalDistance(bot, goal) - 1 } catch { return true } }
     const onDeath = () => finish(false, 'died')
     let doorAt = 0
     const timer = setInterval(() => {
       if (!bot.entity) return finish(false, 'died')
       // walking into a closed door (the plan goes through doors now): open it, as a player does
-      if (Date.now() - doorAt > 1200) { const dd = closedDoorAt(bot); if (dd) { doorAt = Date.now(); bot.activateBlock(dd).catch(() => {}) } }
+      if (Date.now() - doorAt > 1200) { const dd = closedDoorAt(bot) || shutDoorAhead(bot); if (dd) { doorAt = Date.now(); bot.activateBlock(dd).catch(() => {}) } }
       if (arrived(bot, goal)) return finish(true, 'reached')
-      if (cancelled()) return finish(false, 'stopped')
+      if (cancelled() || (stop && stop())) return finish(false, 'stopped')
       if (reflexActive()) return finish(false, 'interrupted')
       const d = goalDistance(bot, goal)
       const busy = bot.pathfinder.isMining() || bot.pathfinder.isBuilding()
+      // (standing while the planner thinks is not the body stuck: its clock waits, two whole searches' worth a walk at most)
+      if (thought < 16000 && bot.pathfinder.thinking && bot.pathfinder.thinking()) { bestAt += 250; thought += 250 }
       if (d < best - 0.9 || busy) { if (d < best) best = d; bestAt = Date.now(); replans = 0; resets = {}; statusSeen = {} }
+      // (A WAY ROUND LEADS AWAY FROM THE GOAL FIRST: a found way that grows shorter under the feet is headway as well as a goal come nearer, and the search's own seconds are not the
+      //  body's - a 76-step way home round the castle was "stuck" every 10s and searched anew, 2026-12-24. The shortest rest of the whole walk: a loop never gets below it)
+      if (lastStatus === 'success') { const rest = (() => { try { return (require('./reflex').plannedPath() || []).length } catch { return 0 } })(); if (rest > 0 && rest < restBest) { restBest = rest; bestAt = Date.now() } }
       if (Date.now() - bestAt > stuckMs) { snap = snapshot(); return finish(false, 'stuck') }
-      if (Date.now() - started > timeoutMs) return finish(false, 'timeout')
+      if (Date.now() - started > timeoutMs + thought) return finish(false, 'timeout')
     }, 250)
     bot.on('goal_reached', onReached)
     bot.on('path_update', onPath)
@@ -658,14 +737,18 @@ function arrived (bot, goal) { const f = bot.entity.position.floored(); return g
 //  keys are the body's own frame: forward along the look, left and right across it. No safe way, no jiggle)
 // (the keys a jiggle may press: each heading's next 1.6 blocks no drop past SAFE_DROP - THE rule the jiggle and the escape's
 //  "stranded on our own blocks" both read)
-function safeJiggles (bot) {
+// (`step`: only a heading the body can go: a wall two thick beside a pillar reads "no drop" - its cells are solid - and is no step off it.
+//  On an old pillar of ours six high beside a wall the descent never ran for that one side; audit 2026-12-23)
+function safeJiggles (bot, { step = false } = {}) {
   const e = bot.entity; const p = e.position
   const fx = -Math.sin(e.yaw); const fz = -Math.cos(e.yaw)
   const vec = { forward: [fx, fz], back: [-fx, -fz], left: [fz, -fx], right: [-fz, fx] }
   const y = Math.floor(p.y + 0.01)
   // (nor onto a fire: a heading whose next 1.6 blocks come down on a stand that burns - world.burnsAt - is no way either.
   //  On the slab row between the grill's campfire rows two of the four keys were a fire with no drop at all, 2026-11-14)
-  return Object.keys(vec).filter(k => [0.8, 1.6].every(r => {
+  const full = (x, h, z) => world.isSolid(world.at(bot, Math.floor(x), h, Math.floor(z)))
+  const walled = k => { const x = p.x + vec[k][0] * 0.8; const z = p.z + vec[k][1] * 0.8; return full(x, y + 1, z) || (full(x, y, z) && (full(x, y + 2, z) || full(p.x, y + 2, p.z))) }
+  return Object.keys(vec).filter(k => !(step && walled(k)) && [0.8, 1.6].every(r => {
     const x = p.x + vec[k][0] * r; const z = p.z + vec[k][1] * r; const d = world.dropAt(bot, x, y, z)
     return d <= world.SAFE_DROP && !world.burnsAt(bot, Math.floor(x), y - d, Math.floor(z))
   }))
@@ -683,7 +766,33 @@ async function jiggle (bot) {
 
 // Doors the planner will not open reliably on this server: open it, walk through toward the goal
 // side, close it behind. Returns true if we ended up on the other side.
-async function crossDoor (bot, goal) {
+// (`first`: the door to cross - the one the caller's way goes through; without it the nearest. `spent`: crossings - door > exit - not to be made again)
+const isWoodDoor = b => !!b && /_door$/.test(b.name) && !/iron_door/.test(b.name)
+const lowerHalf = (bot, b) => { try { if (b.getProperties().half === 'upper') return world.at(bot, b.position.x, b.position.y - 1, b.position.z) } catch {} return b }
+// THE FIRST DOOR ON THE PLANNER'S OWN WAY, within the three blocks crossDoor looks at. The nearest door is the one just come through as often as the next: in the nook before a shut castle door
+// the one behind was 20cm nearer and was crossed nine times, 95s, 2026-12-25 02:08
+function doorOnWay (bot) {
+  const me = bot.entity.position
+  try {
+    for (const n of (require('./reflex').plannedPath() || []).slice(0, 6)) for (const dy of [0, 1]) {
+      const b = world.at(bot, Math.floor(n.x), Math.floor(n.y) + dy, Math.floor(n.z)); if (!isWoodDoor(b)) continue
+      const l = lowerHalf(bot, b); const q = l && l.position
+      return isWoodDoor(l) && Math.abs(q.x - Math.floor(me.x)) <= 3 && Math.abs(q.z - Math.floor(me.z)) <= 3 && Math.abs(q.y - Math.floor(me.y)) <= 1 ? l : null
+    }
+  } catch {}
+  return null
+}
+// THE SHUT DOOR THE NEXT STEP GOES INTO, a step off. The planner cuts the corner into a doorway: from the middle of the cell before it the door's own middle is 1.4 off, closedDoorAt looks 1.15 round the body,
+// and the planner presses no key toward a step its own trial of it cannot make - 8s still before a shut door come at by the corner, and then a crossing by hand, 2026-12-25
+function shutDoorAhead (bot) {
+  const me = bot.entity.position
+  try {
+    const n = (require('./reflex').plannedPath() || [])[0]; if (!n || Math.hypot(Math.floor(n.x) + 0.5 - me.x, Math.floor(n.z) + 0.5 - me.z) > 1.8 || Math.abs(n.y - me.y) > 1.2) return null
+    const b = world.at(bot, Math.floor(n.x), Math.floor(n.y), Math.floor(n.z)); if (!isWoodDoor(b)) return null
+    const l = lowerHalf(bot, b); return isWoodDoor(l) && String(l.getProperties().open) !== 'true' ? l : null
+  } catch { return null }
+}
+async function crossDoor (bot, goal, { first = null, spent = null } = {}) {
   // inside the safehouse the door is known: walk to the step in front of it first
   const hp = require('./memory').get().hutPlan
   // a door hung facing along the wall blocks the way when open: hang it right first
@@ -704,12 +813,11 @@ async function crossDoor (bot, goal) {
     }
   }
   const me = bot.entity.position
-  let door = null
-  for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) for (const dy of [-1, 0, 1]) {
+  let door = first
+  if (!door) for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) for (const dy of [-1, 0, 1]) {
     const b = world.at(bot, me.x + dx, me.y + dy, me.z + dz)
-    if (b && /_door$/.test(b.name) && !/iron_door/.test(b.name)) {
-      let lower = b
-      try { if (b.getProperties().half === 'upper') lower = world.at(bot, b.position.x, b.position.y - 1, b.position.z) } catch {}
+    if (isWoodDoor(b)) {
+      const lower = lowerHalf(bot, b)
       if (lower && (!door || lower.position.distanceTo(me) < door.position.distanceTo(me))) door = lower
     }
   }
@@ -800,6 +908,7 @@ async function crossDoor (bot, goal) {
     else return false
   }
   if (distTo(exit, me) < 0.8) return false // already through: this stall is not about the door
+  if (spent && spent(`${d.x},${d.y},${d.z}>${exit.x},${exit.z}`)) return false // (crossed twice this way in this walk and no nearer the goal: the stall is not this door)
   // not standing on the near-side step yet (coming at the hut from its side): walk to that step first
   const entry = exit === sideA ? sideB : sideA
   if (Math.hypot(me.x - (entry.x + 0.5), me.z - (entry.z + 0.5)) > 1.2 || Math.abs(me.y - entry.y) > 0.4) {
@@ -890,7 +999,8 @@ async function goTo (bot, goal, opts = {}) {
     const meIn = insideHut(bot.entity.position.floored())
     // deep under a goal that is up on the surface: climb out first - walks at the hut door from a cave 21
     // blocks below it timed out one after another for six minutes
-    if (gp && gp.y - bot.entity.position.y > 8 && label !== 'surface' && label !== 'out of the mine' && label !== 'back to mine face' && label !== 'to mine face' && label !== 'back along the ore tunnel' /* (the mine's own open way back, walked - mining.js: its start lies 8+ over the last vein and this climbed straight up through the rock first) */ && isUnderground(bot)) await surface(bot, { shouldStop: opts.shouldStop })
+    // (opts.inRock: the caller's goal lies in the rock as well - the shaft's webs 11 over the mine's face were first a climb of a hundred up to the grass; audit 319)
+    if (gp && !outing && !opts.inRock && gp.y - bot.entity.position.y > 8 && label !== 'surface' && label !== 'out of the mine' && label !== 'back to mine face' && label !== 'to mine face' && label !== 'back along the ore tunnel' /* (the mine's own open way back, walked - mining.js: its start lies 8+ over the last vein and this climbed straight up through the rock first) */ && label !== 'site leg' /* (nor a leg of the site's: its route is walked cell by cell already. From a door in the castle with three of our own cobblestones left on the roof over it - "underground" - the leg up to the attic went out to the rim to climb first, 40s, 2026-12-23) */ && isUnderground(bot) && !(byStairs(bot) && await outByStairs(bot, { shouldStop: opts.shouldStop }))) await surface(bot, { shouldStop: opts.shouldStop })
     if (gp && label !== 'to the safehouse door' && label !== 'beside the hole') {
       if (!meIn && insideHut(gp)) await require('./hut').enterHut(bot, { shouldStop: opts.shouldStop })
       else if (meIn && !insideHut(gp)) await crossDoor(bot, goal).catch(() => false)
@@ -908,10 +1018,10 @@ async function goToInner (bot, goal, opts, a) {
   const r = await goToInner2(bot, goal, opts, a)
   // a walk that ended where it began, stuck or out of time: a give-up from this cell (the pit under the farm held the
   // bot through walks that all ran out their time - "timeout" never counted, and it stood there another hour)
-  // (below a build's floor inside its footprint ONE such walk is enough: the hollow's give-ups drift a cell each - -607,
-  //  -606, -605 - the same-cell count never reached two, and the bot missed its bed and dug in under the castle, 2026-09-29)
+  // (below a build's floor inside its footprint ONE such walk is enough: the hollow's give-ups drift a cell each -
+  //  the same-cell count never reached two, and the bot missed its bed and dug in under the castle, 2026-09-29)
   // (every give-up is recorded where it happened - the count by place is the evidence: "ended where it began" (< 2) missed
-  //  the pocket's shuffle, a leg from -584 giving up at -582 by exactly 2, and the third give-up never reached the escape,
+  //  the pocket's shuffle, a leg giving up 2 blocks on, by exactly 2, and the third give-up never reached the escape,
   //  2026-09-29. Below the floor, one is enough only where the walk began)
   // (a noPath whose search went wide is a verdict on the GOAL, not on this place: unreachable cells tried from one spot in
   //  the castle counted as give-ups here, and two of them would climb out or open our own wall; audit. A narrow search -
@@ -930,9 +1040,12 @@ async function goToInner (bot, goal, opts, a) {
   // where it went. Walks to TWO different goals failing at once from one place is the body stuck there - every chest, home,
   // the trees and explore "stuck ... (noPath)" every 2s from a scaffold top with gaps under it and from a ledge outside the
   // castle wall, the escape never asked, 2026-10-06 22:08 - and the escape runs whatever the search's width said
-  const placeStuck = !r.ok && r.instant && bot.entity ? noteInstant(bot, goal) : 0
+  // (A DROP OUT OF REACH SAYS SOMETHING OF THE DROP, never of this place: two pickups given up among cobwebs "climbed straight out", 16 up and away from all the string, 2026-12-24 10:12.
+  //  A body truly shut in fails its next real walk too, and that one counts)
+  const forDrop = !!opts && opts.label === 'pickup'
+  const placeStuck = !forDrop && !r.ok && r.instant && bot.entity ? noteInstant(bot, goal) : 0
   if (placeStuck && !escaping) log('move', `every walk fails at once from ${fmt(bot.entity.position)} (${placeStuck} goals) - the place is stuck, not the goals: the escape`)
-  if (!r.ok && start && bot.entity && /stuck|timeout|noPath/.test(r.why) && (!goalOnly || placeStuck)) {
+  if (!forDrop && !r.ok && start && bot.entity && /stuck|timeout|noPath/.test(r.why) && (!goalOnly || placeStuck)) {
     const again = stuckHereAgain(bot)
     if (again || placeStuck || (underBuildFloor(bot) && bot.entity.position.distanceTo(start) < 2)) await escapeUp(bot)
   }
@@ -1004,6 +1117,7 @@ async function goToInner2 (bot, goal, opts, { timeoutMs, stuckMs, dig, place, al
   const cancelled = control.token()
   let fails = 0
   const crossed = new Map() // door crossings this walk (see the stall branch)
+  let nearest = goalDistance(bot, goal)
   let interrupts = 0
   let instant = 0
   while (Date.now() < deadline) {
@@ -1026,8 +1140,9 @@ async function goToInner2 (bot, goal, opts, { timeoutMs, stuckMs, dig, place, al
     const zonesOk = here && !allowZones.includes(here.label) ? allowZones.concat([here.label]) : allowZones
     const tRun = Date.now(); const pRun = bot.entity.position.clone()
     // (opts.movements: a walk with its own rules - the build site's - still gets every recovery here; build.goSite)
-    const r = await runGoal(bot, goal, { timeoutMs: Math.max(2000, deadline - Date.now()), stuckMs, movements: opts.movements ? opts.movements() : movementsFor(bot, { dig, place, allowZones: zonesOk, dryHead, spare: opts.spare || null }) })
+    const r = await runGoal(bot, goal, { timeoutMs: Math.max(2000, deadline - Date.now()), stuckMs, movements: opts.movements ? opts.movements() : movementsFor(bot, { dig, place, allowZones: zonesOk, dryHead, spare: opts.spare || null, keepOut: opts.keepOut || null }), stop: opts.stopOnWay ? shouldStop : null })
     if (r.ok) return r
+    if (r.why === 'stopped' && opts.stopOnWay) return r
     // (a plan that failed at once, going nowhere, three times over from here: a verdict, not bad luck - said, not cycled
     //  to the deadline; audit 2026-09-28)
     // (an interruption is the reflex taking the body - a fight, the edge brake - never a verdict on the way: counted here
@@ -1045,7 +1160,10 @@ async function goToInner2 (bot, goal, opts, { timeoutMs, stuckMs, dig, place, al
     //  the path never used; 2026-10-02 analysis)
     // (and a stall IN the doorway - the door's node already passed - or at the safehouse's own door, inside to out: audit)
     const onRoute = (() => { try { const isDoor = b => !!b && /_door$/.test(b.name) && !/iron_door/.test(b.name); const ps = (require('./reflex').plannedPath() || []).slice(0, 6); if (ps.some(n => isDoor(world.at(bot, Math.floor(n.x), Math.floor(n.y), Math.floor(n.z))))) return true; const f = bot.entity.position.floored(); for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) for (const dy of [0, 1]) if (isDoor(world.at(bot, f.x + dx, f.y + dy, f.z + dz))) return true; return !!(goal && goal.x != null && insideHut(f) !== insideHut({ x: goal.x, y: goal.y, z: goal.z })) } catch { return true } })()
-    if (onRoute && await crossDoor(bot, goal).catch(e => { log('move', `door crossing threw: ${e.message}`); return false })) {
+    // (what the body and the planner had at the stall: why it stands a cell short of a shut door with the way free, no key pressed, is not known, 2026-12-25 - finish()'s own account, unsaid when the crossing helped)
+    if (onRoute && r.snap) log('move', `${label}: stalled by a door at ${fmt(bot.entity.position)} {${r.snap}}`)
+    if (goalDistance(bot, goal) < nearest - 1) { nearest = goalDistance(bot, goal); crossed.clear() } // (headway: a door honestly crossed again is a door again)
+    if (onRoute && await crossDoor(bot, goal, { first: doorOnWay(bot), spent: k => (crossed.get(k) || 0) >= 2 }).catch(e => { log('move', `door crossing threw: ${e.message}`); return false })) {
       const n = (crossed.get(lastCross) || 0) + 1; crossed.set(lastCross, n)
       if (n === 1) { fails = 0; continue }
       if (n === 2) log('move', `${label}: through the door ${lastCross.split('>')[0]} the same way again - the stall is past it, not at it`)
@@ -1110,6 +1228,12 @@ const trapLive = (bot, t) => { try { return require('./day').dayNo(bot) - t.day 
 let legSaid = null
 // (the cells an escape opened in our own wall, this escape: a walk out through them proves nothing of the trap - the
 //  builder closes them on its next pass and the pocket catches the bot again; 2026-09-30 audit)
+// a dig on the way out of the ground: what it takes of the hill goes to the craters' word (craters.readCuts), not a pillar of mine nor a cell the builder puts back
+async function cutThrough (bot, b, opts) {
+  const mine = opts.own || require('./litter').has(b.position); const ok = await require('./act').dig(bot, { x: b.position.x, y: b.position.y, z: b.position.z }, opts)
+  if (ok && !mine) require('./craters').cut(b)
+  return ok
+}
 let escOpened = []
 // (finished cells taken getting out of one spot - f0 within 3: at most two pairs till a walk leaves it (clearGiveUps), unless
 //  survival needs it - a count, not a timer: a loop that gets past the "still inside" rule below breaks two, never seven;
@@ -1162,7 +1286,7 @@ async function stepUpSide (bot) {
     for (const c of [c2, c1]) {
       if (world.isAirish(c)) continue
       if (world.isWaterBlock(c) || world.isLavaBlock(c) || !world.NATURAL_RE.test(c.name)) { ok = false; break }
-      if (!await act.dig(bot, c.position, { allowZones: ['farm', 'base', 'orchard'], timeoutMs: 8000, noWalk: true })) { ok = false; break }
+      if (!await cutThrough(bot, c, { allowZones: ['farm', 'base', 'orchard'], timeoutMs: 8000, noWalk: true })) { ok = false; break }
     }
     if (!ok) continue
     const t0 = Date.now()
@@ -1239,13 +1363,14 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
     // (a lone block is ours only standing alone - a drop past SAFE_DROP on every side of it: never the ground under a
     //  stranded body, which would dig a shaft)
     const alone = u => [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dz]) => world.dropAt(bot, u.x + dx + 0.5, u.y + 1, u.z + dz + 0.5) > world.SAFE_DROP)
-    const mine = u => litter.has(u) || require('./build').strayAt(bot, u) || (lone(u) && alone(u))
+    // (build.ourScaffold too: this step's own pillar standing in a cell of the build is no stray and no litter, and the builder now sends the body here from it; audit)
+    const mine = u => litter.has(u) || require('./build').strayAt(bot, u) || require('./build').ourScaffold(bot, u) || (lone(u) && alone(u))
     // STRANDED ON BLOCKS OF OURS: every block the body stands on (gather.standingOn - the hitbox's, not only the cell under its
     // centre) is ours, and no way to step that is not over a drop (safeJiggles - the jiggle's own rule). Read off the centre
     // cell with a drop on all four sides, an L of three of our dirt blocks at y115 in a crown was no pillar: every side of
     // the centre was not a drop, the hitbox rested on the neighbour, and the bot stood there 7 minutes - "no way to jiggle",
     // "open above; no climb" - till the operator dug it down, 2026-10-06
-    const onTop = () => { if (!bot.entity.onGround) return null; const s = gather.standingOn(bot); return s.length && s.every(mine) && !safeJiggles(bot).length ? s : null }
+    const onTop = () => { if (!bot.entity.onGround) return null; const s = gather.standingOn(bot); return s.length && s.every(mine) && !safeJiggles(bot, { step: true }).length ? s : null }
     // (no sky test: a canopy's leaves read as a roof, and the descent stopped after one block each escape; audit)
     // (the ground flag settles first: mineflayer reads onGround false a tick at a time while standing - "came down our pillar:
     //  from X to X" three times, 2026-10-03)
@@ -1292,7 +1417,7 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
       // (THE descent - gather.climbDownPillar: the block the body stands on while it is ours, each drop to the next solid
       //  within SAFE_DROP, never onto lava or into water; force: a seeded block here too - the body stands on it because a
       //  climb put it there, survival outranks inferred ownership, the grief plan's escape net; audit)
-      const n = await gather.climbDownPillar(bot, mine, { allowZones: ['*'], force: true, max: 24 })
+      const n = await gather.climbDownPillar(bot, mine, { allowZones: ['*'], force: true, max: 24, onDug: require('./build').wayLaidGone })
       // (nothing came down: said, and on to the ladder's other ways - never a 'came down' in place, 2026-10-03)
       if (!n) log('move', `our blocks at ${fmt(f0)} would not come down: ${gather.downWhy() || 'no reason given'}`)
       else {
@@ -1379,7 +1504,7 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
       // (or, under the floor, the earth round the pocket: the slope's dirt and stone the ordinary dig takes anyway - a
       //  player digs out of a hole through the ground, not only through the build; never with sand or gravel over it,
       //  which falls into the tunnel; audit 2026-09-29)
-      const earth = (x, y, z, b) => !cellAt(x, y, z) && !act.digRefusal(bot, b, { allowZones: ['build', 'base'] }) && !/sand$|gravel|concrete_powder/.test((world.at(bot, x, y + 1, z) || {}).name || '')
+      const earth = (x, y, z, b) => !cellAt(x, y, z) && !act.digRefusal(bot, b, { allowZones: ['build', 'built', 'base'] }) && !/sand$|gravel|concrete_powder/.test((world.at(bot, x, y + 1, z) || {}).name || '')
       const ours = (x, y, z) => { const b = world.at(bot, x, y, z); return !!b && (world.isAirish(b) || (!!cellAt(x, y, z) && !holdsUp(x, y, z) && !world.isLavaBlock(b) && !world.isWaterBlock(b)) || earth(x, y, z, b)) }
       // (safe ground past the wall: room for the body and a drop a fall does not hurt - the castle's outer walls stand over
       //  a 6-9 block drop, and air past them is a lip, not a way out; audit)
@@ -1504,7 +1629,7 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
           const mine = !!cellAt(u.x, u.y, u.z)
           log('move', `enclosed at ${fmt(f0)}: standing on our own ${ub.name} at ${fmt(u)} (top ${top.toFixed(2)}) walled in at head height - taking it out to settle onto the ${fl.name} under it (the builder puts it back)`)
           escOpened.push(u)
-          const dug = await act.dig(bot, u, { own: mine, force: mine, noWalk: true, allowZones: ['build', 'base'], timeoutMs: 8000 }).catch(() => false)
+          const dug = await act.dig(bot, u, { own: mine, force: mine, noWalk: true, allowZones: ['build', 'built', 'base'], timeoutMs: 8000 }).catch(() => false)
           await gather.landed(bot, 1000)
           const now = world.standCell(bot)
           if (dug && W.next(now).some(n => !room.has(kk(n)))) {
@@ -1518,6 +1643,41 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
           if (dug || kk(now) !== kk(me)) { log('move', `enclosed: taking out the ${ub.name} at ${fmt(u)} did not free me (at ${fmt(now)}, no step on${dug ? '' : ', not dug: ' + (act.lastDigWhy() || '?')}) - the next escape reads the walls from here`); if (dug) noteTrap(bot, f0); else escOpened = escOpened.filter(q => kk(q) !== kk(u)); return false }
           escOpened = escOpened.filter(q => kk(q) !== kk(u)) // (nothing opened)
           log('move', `enclosed: the ${ub.name} at ${fmt(u)} would not come out (${act.lastDigWhy() || 'not dug'}) - a wall next`)
+        }
+      }
+      // 2c. BEFORE A FINISHED WALL: DOWN THROUGH OUR OWN SCAFFOLD. Every block the body stands on is a stray of ours that holds
+      //     nothing of the build up - a temporary way's top in a tower room, a safe floor three under it: two finished cells were
+      //     broken beside it, 2026-12-22 22:13. Not onTop's case (above: every way to step is over a drop) - here there are
+      //     sides, and they lead nowhere. Down by THE descent (each drop within SAFE_DROP); the next escape reads from there
+      //     (only where a finished wall would really be broken - finishOk - and only when it ENDS the shut-in: the way-out search,
+      //      with those blocks gone, gets out from the floor under them. Down into a room as shut, the climb puts the tower back
+      //      and the next pass takes it down, for ever, each time wiping the count that stops a third finished pair; audit 130)
+      if ((!best || best.cost >= 10) && finishOk() && bot.entity.onGround && kk(world.standCell(bot)) === kk(me)) {
+        const strayOurs = u => build.ourScaffold(bot, u)
+        const on = gather.standingOn(bot)
+        const gone = new Set(); let foot = null // (what comes down, and the stand under it)
+        if (on.length && on.every(strayOurs)) {
+          // (each column under the body, its own the last: through what is ours and the open air under it, no gap past a safe drop)
+          for (const c of on.filter(q => q.x !== me.x || q.z !== me.z).concat([{ x: me.x, y: me.y - 1, z: me.z }])) {
+            let gap = 0; foot = null
+            for (let y = c.y; gap <= world.SAFE_DROP; y--) {
+              if (strayOurs({ x: c.x, y, z: c.z })) { gone.add(`${c.x},${y},${c.z}`); gap = 0 } else if (world.isSolid(world.at(bot, c.x, y, c.z)) || !world.at(bot, c.x, y, c.z)) break
+              else gap++
+              foot = { x: c.x, y, z: c.z }
+            }
+          }
+        }
+        if (foot && build.wayOut(bot, { x: NaN, y: NaN, z: NaN }, foot, false, gone)) {
+          log('move', `enclosed at ${fmt(f0)}: standing on scaffold of ours at ${on.map(fmt).join(' ')} - down through it before any finished wall`)
+          const n = await gather.climbDownPillar(bot, strayOurs, { allowZones: ['build', 'built', 'base'], force: true, max: 24, onDug: build.wayLaidGone }).catch(() => 0)
+          await gather.landed(bot)
+          if (n) {
+            const out = !searchOut && build.wayOut(bot, { x: NaN, y: NaN, z: NaN }, null, false)
+            log('move', `enclosed: down ${n} block${n > 1 ? 's' : ''} of our scaffold, from ${fmt(me)} to ${fmt(world.standCell(bot))}${out ? ' - a way out from there' : ' - the next escape reads it from there'}`)
+            if (out) clearGiveUps(f0) // (out means out: still inside, the counts stay)
+            return out
+          }
+          log('move', `enclosed: our scaffold at ${fmt(f0)} would not come down (${gather.downWhy() || 'no reason given'}) - a wall next`)
         }
       }
       // 3. a finished cell last: no door, no unfinished wall - out through the cheapest finished one now
@@ -1572,7 +1732,7 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
           if (!stepThrough(at, sd.dx, sd.dz)) { log('move', `enclosed: no step from ${fmt(at)} into ${fmt(p0)} even opened (a panel on that side, no head room) - not opening it`); break }
           for (const dy of [1, 0]) {
             const b = world.at(bot, p0.x, p0.y + dy, p0.z)
-            if (b && !world.isAirish(b)) { escOpened.push({ x: p0.x, y: p0.y + dy, z: p0.z }); log('move', `enclosed: taking our own ${b.name} at ${fmt({ x: p0.x, y: p0.y + dy, z: p0.z })}`); const mine = !!cellAt(p0.x, p0.y + dy, p0.z); if (await act.dig(bot, { x: p0.x, y: p0.y + dy, z: p0.z }, { own: mine, force: mine, noWalk: true, allowZones: ['build', 'base'], timeoutMs: 8000 }).catch(() => false)) dugAny = true }
+            if (b && !world.isAirish(b)) { escOpened.push({ x: p0.x, y: p0.y + dy, z: p0.z }); const mine = !!cellAt(p0.x, p0.y + dy, p0.z); const litter = require('./litter').has({ x: p0.x, y: p0.y + dy, z: p0.z }); log('move', `enclosed: taking ${mine || litter ? 'our own' : 'the'} ${b.name} at ${fmt({ x: p0.x, y: p0.y + dy, z: p0.z })}`); if (await act.dig(bot, { x: p0.x, y: p0.y + dy, z: p0.z }, { own: mine, force: mine, noWalk: true, allowZones: ['build', 'built', 'base'], timeoutMs: 8000 }).catch(() => false)) { dugAny = true; if (!mine && !litter) { try { require('./craters').noteWalk(bot, b) } catch {} } } } // (the hill's ground is no cell the builder puts back: on the craters' list, as a walk's cut is; five blocks east of the castle, 2026-12-25)
           }
           await act.collectDrops(bot, { radius: 4, maxMs: 3000 }).catch(() => {}) // (a door dug comes back whole: the builder re-places it)
           if (!safe(p0.x, p0.y, p0.z)) { log('move', `enclosed: the cell opened at ${fmt(p0)} stands over a drop - not stepping in`); break } // (room, and a drop a fall does not hurt)
@@ -1682,7 +1842,11 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
     const stepOut = q => pocket ? (() => { try { return require('./build').walkModel(bot).next(q).some(n => !inPocket(n.x, n.y, n.z)) } catch { return true } })() : [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => world.standable(bot, q.x + dx, q.y, q.z + dz) || (world.standable(bot, q.x + dx, q.y + 1, q.z + dz) && world.isAirish(world.at(bot, q.x, q.y + 2, q.z))) || world.standable(bot, q.x + dx, q.y - 1, q.z + dz))
     // (and a hole is a couple of blocks deep: past three up under open sky this is no hole - a low canopy all round read no
     //  step out and would have climbed into the trees; audit)
-    if (bot.entity.onGround && !world.feetInWater(bot) && openAbove(f) && !pit && (stepOut(f) || f.y >= f0.y + 3)) break
+    // (STANDING, act.grounded, never the raw flag: false for a tick while standing, it let the climb go by its own end)
+    // (A HOLE HAS WALLS, at the feet or the head: with none on any side - the top of our own pillar - there is nothing to climb out of, and up is only further from the ground. The three-up cap is
+    //  for what is walled on some sides; walled on all four it is a hole still, however deep. Trees are no walls, as they are no roof)
+    const walls = [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([dx, dz]) => [0, 1].some(dy => { const b = world.at(bot, f.x + dx, f.y + dy, f.z + dz); return !!b && b.boundingBox === 'block' && !world.LEAF_RE.test(b.name) && !world.LOG_RE.test(b.name) })).length
+    if (act.grounded(bot) && !world.feetInWater(bot) && openAbove(f) && !pit && (stepOut(f) || !walls || (walls < 4 && f.y >= f0.y + 3))) break
     climbedAny = true
     for (const dy of [2, 1]) {
       const b = world.at(bot, f.x, f.y + dy, f.z)
@@ -1697,7 +1861,7 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
       const holdsUp = !!(b && j && j.cells.some(c => c.sup && `${c.sup.x},${c.sup.y},${c.sup.z}` === bk))
       const ours = !!(b && under && !holdsUp && j.index && j.index.has(bk))
       if (ours && !world.isAirish(b)) log('move', `climbing out: taking our own ${b.name} over my head at ${bk} - the builder puts it back`)
-      if (b && !world.isAirish(b) && !world.isWaterBlock(b) && !await act.dig(bot, b.position, { own: ours, force: ours, allowZones: ['farm', 'base', 'orchard', 'build'], timeoutMs: 8000, noWalk: true })) { log('move', `climbing out: can't clear ${b.name} over my head at ${fmt(b.position)}`); return false }
+      if (b && !world.isAirish(b) && !world.isWaterBlock(b) && !await cutThrough(bot, b, { own: ours, force: ours, allowZones: ['farm', 'base', 'orchard', 'build', 'built'], timeoutMs: 8000, noWalk: true })) { log('move', `climbing out: can't clear ${b.name} over my head at ${fmt(b.position)}`); return false }
     }
     // (the tower's cell an UNPLACED CELL OF THE BUILD - a hole left in the plaza's floor, the bot in it, sides a block too low:
     //  filler is refused there, and the climb ended "no way up" for half an hour, 2026-10-04. Its own block from the pack goes
@@ -1739,7 +1903,7 @@ async function escapeUpInner (bot, { proven: provenBy = false } = {}) {
 // powder snow, magma, cactus, a campfire, a berry bush, dripstone; no hostile there), only with the health to spare
 // (DROP_HP; the fall costs drop-3). The lowest such drop; faced, walked off with the edge brake and the ledge crouch
 // standing aside for that one column (reflex.chooseDrop). One rule, logged either way.
-const DROP_HAZARD = /^(magma_block|cactus|campfire|soul_campfire|powder_snow|pointed_dripstone|sweet_berry_bush|wither_rose|fire|soul_fire|cobweb|lava|water)$/
+const DROP_HAZARD = /^(big_dripleaf|magma_block|cactus|campfire|soul_campfire|powder_snow|pointed_dripstone|sweet_berry_bush|wither_rose|fire|soul_fire|cobweb|lava|water)$/
 const DROP_HP = 16
 // (one a while: a drop that lands somewhere stuck again is no reason for the next - a chain of drops is a descent nobody
 //  chose; audit 2026-10-06)
@@ -1863,10 +2027,35 @@ async function controlledDrop (bot, perch = null) {
   }
   dropTries.push(Date.now())
   log('move', `stuck at ${fmt(f)} with no walk and no safe step - a controlled ${best.drop}-block drop onto the ${best.land} at ${fmt(best)} (hp ${Math.round(bot.health)})`)
+  const down = await takeDrop(bot, f, best)
+  if (down) lastDropAt = Date.now()
+  log('move', down ? `dropped: from ${fmt(f)} to ${fmt(bot.entity.position)} (hp ${Math.round(bot.health)})` : `the controlled drop from ${fmt(f)} did not go: still at ${fmt(bot.entity.position)}`)
+  return down
+}
+// THE DROP AWAY FROM A MOB, the way a player leaves a ledge with a creeper behind them: a flight with no walkable way left backed into the edge
+// guard over a 4-block drop, 1 hp of a fall, for 7s - a skeleton's arrows and a creeper's 11 hp at the end of it, dead, 2026-12-23 18:13. The
+// controlled drop's own landings, never toward the mob, the fall's cost to spare. Read at once, from where the body stands. null: none
+function dropFrom (bot, threat) {
+  const p = bot.entity.position; if (!bot.entity.onGround || bot.vehicle || world.feetInWater(bot)) return null
+  const f = { x: Math.floor(p.x), y: Math.floor(p.y + 0.01), z: Math.floor(p.z) }; let best = null
+  const tx = threat.x - p.x; const tz = threat.z - p.z; const tl = Math.hypot(tx, tz) || 1
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    if ((dx * tx + dz * tz) / tl > 0.5) continue
+    const c = { x: f.x + dx, z: f.z + dz }; const L = dropLanding(bot, c, f.y)
+    if (!L || L.wall || L.drop <= world.SAFE_DROP || bot.health - (L.drop - world.SAFE_DROP) < 3) continue
+    const c2 = { x: c.x + dx, z: c.z + dz }
+    if (!driftLanding(bot, c2, f.y, L.feet.y) || !stepOnFrom(bot, L.feet, [-dx, -dz])) continue
+    if (!best || L.drop < best.drop) best = Object.assign({ drop: L.drop, land: L.land, c, c2, dir: [dx, dz], from: f }, L.feet)
+  }
+  return best
+}
+async function takeDrop (bot, f, best) {
+  const reflex = require('./reflex'); const gather = require('./gather')
   const release = reflex.chooseDrop(best.c, { from: f, beyond: best.c2 })
   try {
     try { bot.pathfinder.setGoal(null) } catch {}
-    bot.setControlState('sneak', false)
+    // (every key a flight left down: back held with forward and the body stood 2s on the edge, the creeper walked up and blew; audit 2026-12-23)
+    for (const k of ['back', 'left', 'right', 'jump', 'sprint', 'sneak']) bot.setControlState(k, false)
     // (along the pure heading: no sideways part carries the body into a diagonal column - the perpendicular stays f's, c's)
     const [hx, hz] = best.dir
     await bot.look(Math.atan2(-hx, -hz), 0, true).catch(() => {})
@@ -1884,10 +2073,7 @@ async function controlledDrop (bot, perch = null) {
     if (!bot.entity.onGround) { bot.setControlState('back', true); await sleep(50); bot.setControlState('back', false) }
     await gather.landed(bot, 2500)
   } finally { release(); bot.setControlState('forward', false); bot.setControlState('back', false) }
-  const down = Math.floor(bot.entity.position.y + 0.01) < f.y
-  if (down) lastDropAt = Date.now()
-  log('move', down ? `dropped: from ${fmt(f)} to ${fmt(bot.entity.position)} (hp ${Math.round(bot.health)})` : `the controlled drop from ${fmt(f)} did not go: still at ${fmt(bot.entity.position)}`)
-  return down
+  return Math.floor(bot.entity.position.y + 0.01) < f.y
 }
 
 async function goNear (bot, pos, range = 2, opts = {}) {
@@ -1931,6 +2117,35 @@ function isUnderground (bot) {
   return rock >= 3
 }
 
+// How many loose blocks (sand, gravel) come down when the block at x,y,z is dug: itself no count, those stacked on it. Pure over world.at
+function fallsWith (bot, x, y, z) { let n = 0; for (let k = 1; k <= 24; k++) { const b = world.at(bot, x, y + k, z); if (!b || !world.FALLING_RE.test(b.name)) break; n++ } return n }
+// OUT OF OUR OWN MINE BY ITS STAIRS, for every walk that has to come up: walk out the way we came (tunnel and stairs) rather than pillar up through rock -
+// without a pickaxe that is 7.5s a block
+// (IN it - on the mine's own path: 90 of the cursor counted an ore dug 50 across and 40 below as "in the mine", and the walk
+//  to the entrance tunnelled across and pillared the entrance column 40 high where the climb straight up was shorter,
+//  2026-09-28)
+// (the walk to the bed at night went by goTo's own climb, which did not know the stairs: from y2 straight up through the rock and gravel to come out in the open, the stairs'
+//  top 30b from the bed, 2026-12-24 06:22)
+// -> true: out at the entrance
+function byStairs (bot) { const mine = require('./memory').get().mine; return !!(isUnderground(bot) && mine && mine.entrance && mine.cursor && require('./mining').inOwnMine(bot) && world.dist3(bot.entity.position, mine.entrance) > 4) }
+let outing = false // (a walk of the way out itself - to our own plug, 8 and more up the stairs - is not one more to be climbed out for: round and round)
+async function outByStairs (bot, { shouldStop } = {}) {
+  const mine = require('./memory').get().mine
+  // (the time the way out takes: a flight from y16 is 110+ stair cells - 120s fell short and the bot dug up through the
+  //  rock instead; audit 2026-10-02)
+  // (THE STAIRS WALKED, NOT DUG, first - a missing floor laid, none taken: where the flight crosses a cave on a bare walkway the
+  //  planner that may dig keeps off the open edge and goes a step lower through the rock, floor after floor, all the way up. The
+  //  new flight's top 34 steps lay one and two low after one climb, its stone pickaxe worn out on them, and the next trip down
+  //  found the stairs shut, 2026-12-23 02:01-02:12. No way so - a real hole, rubble: with the pickaxe, as before; audit)
+  outing = true
+  try {
+    await require('./mining').openPlug(bot, { shouldStop })
+    const climb = o => goTo(bot, new goals.GoalBlock(mine.entrance.x, mine.entrance.y, mine.entrance.z), Object.assign({ timeoutMs: Math.max(120000, Math.min(480000, world.dist3(bot.entity.position, mine.entrance) * 2500)), stuckMs: 15000, label: 'out of the mine', shouldStop }, o))
+    let out = await climb({ dig: false })
+    if (!out.ok && isVerdict(out)) out = await climb({})
+    return !!out.ok
+  } finally { outing = false }
+}
 // Get to open air: let the planner find a way up, else dig straight up and pillar.
 async function surface (bot, { shouldStop } = {}) {
   const s = surfaceYHere(bot)
@@ -1965,42 +2180,64 @@ async function surface (bot, { shouldStop } = {}) {
   // straight up is the fastest way out of rock: dig the two cells above, jump, place under us
   const act = require('./act')
   const inv = require('./inventory')
-  const y0 = me.y
-  for (let i = 0; i < 90 && isUnderground(bot); i++) {
-    if (shouldStop && shouldStop()) return false
-    const p = bot.entity.position.floored()
-    let blocked = false
-    for (const dy of [2, 3]) {
-      for (let k = 0; k < 6; k++) { // falling sand/gravel refills the cell
-        const b = world.at(bot, p.x, p.y + dy, p.z)
-        if (!b) { blocked = true; break }
-        if (world.isLavaBlock(b) || world.isWaterBlock(b) || world.lavaNear(bot, { x: p.x, y: p.y + dy, z: p.z }, 1)) { blocked = true; break }
-        if (world.isAirish(b)) break
-        if (!await act.dig(bot, { x: p.x, y: p.y + dy, z: p.z }, { force: true, timeoutMs: 12000 })) { blocked = true; break }
-        await sleep(world.FALLING_RE.test(b.name) ? 600 : 50)
+  const y0 = me.y; let noPick = false
+  // (THE CEILING THAT HOLDS UP GRAVEL IS NOT DUG FROM UNDER IT: the stone at head+1 dug, four gravel over it came down past the
+  //  cell onto the body - buried, 20 to 0, 2026-12-23 01:26. The planner has the rule - dontMineUnderFallingBlock - and goes
+  //  round by a stair, below; only with no stair to be had is it dug all the same, and the buried reflex digs the body out.
+  //  -> 'stop' | 'falling' | 'end')
+  const climb = async throughFalling => {
+    for (let i = 0; i < 90 && isUnderground(bot); i++) {
+      if (shouldStop && shouldStop()) return 'stop'
+      // (THE PICKAXE WORN OUT ON THE CLIMB: a new one from the pack before the next block - by hand it is 7.5s a block all the way up,
+      //  the cobble, the sticks and the table in the pack, 2026-12-23. Tried once a climb when it fails; never on the way to a table)
+      if (!noPick && !inv.bestTool(bot, 'pickaxe', 1)) {
+        const craft = require('./craft'); noPick = !craft.packMakes(bot, 'stone_pickaxe') || !await craft.keepTool(bot, 'pickaxe', { minUses: 1, noWithdraw: true, shouldStop }).catch(() => false)
+        await craft.packUpTables(bot, { carved: true }).catch(() => {}) // (its gap in the shaft's wall too: nobody sleeps here; audit)
+        if (shouldStop && shouldStop()) return 'stop'
+      }
+      const p = bot.entity.position.floored()
+      let blocked = false
+      for (const dy of [2, 3]) {
+        for (let k = 0; k < 6; k++) { // falling sand/gravel refills the cell
+          const b = world.at(bot, p.x, p.y + dy, p.z)
+          if (!b) { blocked = true; break }
+          if (world.isLavaBlock(b) || world.isWaterBlock(b) || world.lavaNear(bot, { x: p.x, y: p.y + dy, z: p.z }, 1)) { blocked = true; break }
+          if (world.isAirish(b)) break
+          const over = fallsWith(bot, p.x, p.y + dy, p.z)
+          if (over && !throughFalling) { log('move', `${over} loose ${over === 1 ? 'block' : 'blocks'} would come down on me with the ${b.name} at ${p.x},${p.y + dy},${p.z} - not digging it from under them: a stair round it first`); return 'falling' }
+          if (!await cutThrough(bot, b, { force: true, timeoutMs: 12000 })) { blocked = true; break }
+          await sleep(world.FALLING_RE.test(b.name) ? 600 : 50)
+        }
+        if (blocked) break
       }
       if (blocked) break
+      const filler = inv.items(bot).find(it => /^(dirt|cobblestone|andesite|diorite|granite|tuff|cobbled_deepslate|netherrack|stone)$/.test(it.name))
+      if (!filler) break
+      // (never a tower beside an open drop: the next step off its top is the fall - see the shaft below)
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const q = { x: p.x + dx, y: p.y, z: p.z + dz }
+        const qb = world.at(bot, q.x, q.y, q.z)
+        // (never in a zone - the build's cells, a hole's last face, the base - nor a protected block: placeSupport's rule; audit)
+        if (!qb || !world.isAirish(qb) || inZone(q, 1) || isProtected(qb, 'fill') || world.dropAt(bot, q.x + 0.5, q.y, q.z + 0.5) <= world.SAFE_DROP) continue
+        if (await act.place(bot, q, filler.name, { noWalk: true, allowZones: ['*'] }).catch(() => false)) require('./litter').note(bot, q, filler.name)
+      }
+      if (!await require('./gather').towerUp(bot, { allowZones: ['*'], protectedOk: true })) break // (surfacing from under the rock: survival's)
     }
-    if (blocked) break
-    const filler = inv.items(bot).find(it => /^(dirt|cobblestone|andesite|diorite|granite|tuff|cobbled_deepslate|netherrack|stone)$/.test(it.name))
-    if (!filler) break
-    // (never a tower beside an open drop: the next step off its top is the fall - see the shaft below)
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const q = { x: p.x + dx, y: p.y, z: p.z + dz }
-      const qb = world.at(bot, q.x, q.y, q.z)
-      // (never in a zone - the build's cells, a hole's last face, the base - nor a protected block: placeSupport's rule; audit)
-      if (!qb || !world.isAirish(qb) || inZone(q, 1) || isProtected(qb, 'fill') || world.dropAt(bot, q.x + 0.5, q.y, q.z + 0.5) <= world.SAFE_DROP) continue
-      if (await act.place(bot, q, filler.name, { noWalk: true, allowZones: ['*'] }).catch(() => false)) require('./litter').note(bot, q, filler.name)
-    }
-    if (!await require('./gather').towerUp(bot, { allowZones: ['*'], protectedOk: true })) break // (surfacing from under the rock: survival's)
+    return 'end'
   }
+  const c0 = await climb(false)
+  if (c0 === 'stop') return false
   if (!isUnderground(bot)) { log('move', `surfaced at y${Math.floor(bot.entity.position.y)} (climbed ${Math.floor(bot.entity.position.y) - y0})`); return true }
   // (a stair dug up through the rock first - rock both sides, no open column top to step off; a tower only if that fails. The
   //  planner's own tower beside a shaft was the fatal step, 2026-09-29; audit)
   const r0 = await goTo(bot, new goals.GoalY(surfaceYHere(bot) || s), { timeoutMs: 60000, stuckMs: 12000, label: 'surface by a stair', shouldStop, dig: true, place: false })
   if (r0.ok || !isUnderground(bot)) return true
   const r = await goTo(bot, new goals.GoalY(surfaceYHere(bot) || s), { timeoutMs: 60000, stuckMs: 12000, label: 'surface', shouldStop })
-  return r.ok || !isUnderground(bot)
+  if (r.ok || !isUnderground(bot)) return true
+  if (c0 !== 'falling' || (shouldStop && shouldStop()) || bot.health < 14) return false
+  log('move', 'no stair round the loose blocks overhead - up through them (hp ' + Math.round(bot.health) + ')')
+  await climb(true)
+  return !isUnderground(bot)
 }
 
 // A crossing that got us somewhere clears the boat's record; a failed one - or a "crossing" of a few blocks, which is
@@ -2016,7 +2253,8 @@ function strandedAt (bot) { return stranded.at && world.dist2(stranded.at, bot.e
 //  that starts within 16 of it, dropped by one that starts anywhere else)
 let shoreFail = null // { at, n }
 function boatScore (r, fails) {
-  if (r.why === 'no boat') return 3
+  if (r.why === 'no headway' && (r.travelled || 0) < 4) return 3 // (wedged where it was set down: the next push gains as little. Three waits of 20 s in a swamp's edge, 2026-12-24 16:29)
+  if (r.why === 'no boat' || r.why === 'no landing') return 3 // (no landing: the shore was looked along already)
   if (!r.ok || (r.travelled || 0) < 8) return fails + 1
   return 0
 }
@@ -2051,11 +2289,86 @@ function legPoint (me, lx, lz, target, box, traps = []) {
   for (let k = Math.floor(n); k >= 2; k--) { const x = Math.round(me.x + Math.cos(ang) * k); const z = Math.round(me.z + Math.sin(ang) * k); if (!trapAt(x, z)) return { x, z, moved: 'short of a trap' } }
   return { x: lx, z: lz, moved: null }
 }
+// THE WHOLE WAY ROUND THE BUILD, for a walk in short straight legs (a lead with animals at its heels): the points from `me` to
+// `target`, no line between two of them through the box (one out); the corners stand 3 out, as legPoint's. legPoint names ONE
+// corner and leaves the rest to the planner - from the west side the corner it names may lie across the box. Clear line, or
+// the target itself inside: the target alone. From inside: out by the nearest side first. Pure (offline tests).
+function wayRound (me, target, box) {
+  if (!box) return [target]
+  const a = { x1: box.x1 - 1, x2: box.x2 + 2, z1: box.z1 - 1, z2: box.z2 + 2 } // (a block clear on every side: the last cells end at x2 + 1)
+  const inside = p => p.x >= a.x1 && p.x <= a.x2 && p.z >= a.z1 && p.z <= a.z2
+  if (inside(target)) return [target]
+  const crosses = (p, q) => {
+    let t0 = 0; let t1 = 1
+    for (const [o, d, lo, hi] of [[p.x, q.x - p.x, a.x1, a.x2], [p.z, q.z - p.z, a.z1, a.z2]]) {
+      if (Math.abs(d) < 1e-9) { if (o < lo || o > hi) return false; continue }
+      const u = (lo - o) / d; const v = (hi - o) / d
+      t0 = Math.max(t0, Math.min(u, v)); t1 = Math.min(t1, Math.max(u, v))
+      if (t0 > t1) return false
+    }
+    return true
+  }
+  if (inside(me)) {
+    const out = [{ x: box.x1 - 3, z: me.z }, { x: box.x2 + 3, z: me.z }, { x: me.x, z: box.z1 - 3 }, { x: me.x, z: box.z2 + 3 }]
+      .map(p => ({ x: Math.floor(p.x), y: target.y, z: Math.floor(p.z) })).sort((p, q) => Math.hypot(p.x - me.x, p.z - me.z) - Math.hypot(q.x - me.x, q.z - me.z))[0]
+    return [out, ...wayRound(out, target, box)]
+  }
+  const cs = [[box.x1 - 3, box.z1 - 3], [box.x1 - 3, box.z2 + 3], [box.x2 + 3, box.z1 - 3], [box.x2 + 3, box.z2 + 3]].map(([x, z]) => ({ x, y: target.y, z }))
+  let best = null
+  const go = (p, way, len) => {
+    if (best && len >= best.len) return
+    if (!crosses(p, target)) { const l = len + Math.hypot(target.x - p.x, target.z - p.z); if (!best || l < best.len) best = { len: l, way: [...way, target] }; return }
+    for (const c of cs) if (!way.includes(c) && !crosses(p, c)) go(c, [...way, c], len + Math.hypot(c.x - p.x, c.z - p.z))
+  }
+  go(me, [], 0)
+  return best ? best.way : [target]
+}
+// ROUND SOMEBODY ELSE'S PLACE, as round our own build: inside it nothing is dug and nothing placed, so a hillside there is a wall. The straight line to the savanna
+// ran over a player's base 110 by 100: seven legs of half a minute into the same two dead ends at its edge, 2026-12-23 13:13. The way's first point clear of the
+// nearest such place on the line (from inside: out by the nearest side) - null with none in the way, or the target in it. At the walk's own height only: a place
+// deep under the way is no wall. Pure (offline tests)
+function roundTheirs (me, target, places) {
+  const inside = (b, p) => p.x >= b.x1 && p.x <= b.x2 && p.z >= b.z1 && p.z <= b.z2
+  const flat = p => ({ x: p.x, y: target.y, z: p.z }); const d = (a, b) => Math.hypot(a.x - b.x, a.z - b.z)
+  let best = null
+  for (const b of places) {
+    if (b.y1 > me.y + 8 || b.y2 < me.y - 8 || inside(b, target)) continue
+    const way = wayRound(flat(me), target, b); if (way.length < 2) continue
+    const off = inside(b, me) ? 0 : d(me, { x: Math.max(b.x1, Math.min(b.x2, me.x)), z: Math.max(b.z1, Math.min(b.z2, me.z)) })
+    if (!best || off < best.off) best = { off, way }
+  }
+  // (at a corner already: on to the next - a leg ends within 4 of its point, the boat within 3)
+  return best ? best.way.find((p, i) => i === best.way.length - 1 || d(me, p) > 7) : null
+}
+// THE GROUND'S HEIGHT IN A COLUMN IN VIEW, for the lay of the land: from well over the head down by fours, then up to the top of what is there (a thin ledge missed is a ledge)
+function landTop (bot, x, z, y0) {
+  const hard = y => { const b = world.at(bot, x, y, z); return !b ? null : world.isWaterBlock(b) || world.isLavaBlock(b) ? 2 /* (lava: as little a way as the sea) */ : world.isSolid(b) && !world.LEAF_RE.test(b.name) && !world.LOG_RE.test(b.name) ? 1 : 0 }
+  for (let y = Math.min(y0 + 120, 316); y > y0 - 120 && y > -60; y -= 4) {
+    const h = hard(y); if (h == null) return null
+    if (!h) continue
+    let t = y; let k = h; for (let u = y + 1; u < y + 4; u++) { const q = hard(u); if (!q) break; t = u; k = q }
+    return { y: t, water: k === 2 }
+  }
+  return null
+}
+// UNDER AN OVERHANG, not underground: open sky a few level steps off. Ashore at a cliff's foot, rock over the head, the walk dug 33 up through it into the mountain, 2026-12-24 09:02
+function underLedge (bot, far = 8) {
+  const me = bot.entity.position.floored(); const open = (x, y, z) => world.isAirish(world.at(bot, x, y, z))
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+    let y = me.y
+    for (let k = 1; k <= far; k++) {
+      const x = me.x + dx * k; const z = me.z + dz * k
+      if (!open(x, y, z) || !open(x, y + 1, z)) { if (open(x, y + 1, z) && open(x, y + 2, z)) y++; else break }
+      const t = landTop(bot, x, z, me.y); if (t && t.y < y + 2) return true
+    }
+  }
+  return false
+}
 async function travel (bot, target, opts = {}) {
   // (anyY: a place on the map, not a block - the ground there at whatever height it is. An explore leg aimed at its own
   //  start height over a valley 50 lower; the planner towered up out of the valley toward it and the bot fell 28
   //  blocks off the pillar, 2026-09-26)
-  const { range = 3, shouldStop: stop0, label = 'travel', maxMs = 15 * 60000, anyY = false, underground = false } = opts
+  const { range = 3, shouldStop: stop0, label = 'travel', maxMs = 15 * 60000, anyY = false, underground = false, look = false } = opts // (look: a place gone to for the view from it - a lead's end)
   const boat = require('./boat')
   // A stop asked for over open water waits for land: the night rule stopped a walk mid-ocean and the bot trod
   // water "staying put" until it drowned (2026-09-23). Only the operator's stop (control) ends a trip afloat.
@@ -2063,11 +2376,32 @@ async function travel (bot, target, opts = {}) {
   const t0 = Date.now()
   const cancelled = control.token()
   let legFails = 0
+  const ends = [] // (where the failed legs ended)
+  let roundSaid = null
+  // (what this leg, or this stretch by boat, heads for: the target, or the next point round somebody else's place on the line)
+  const headFor = me => {
+    let q = null; try { q = roundTheirs(me, target, require('./foreign').boxes()) } catch {}
+    if (!q || (q.x === target.x && q.z === target.z)) {
+      // (by water, round an ocean monument the same way: boat.js)
+      const m = boat.swimming(bot) || boat.inBoat(bot) || boat.boatItem(bot) ? (() => { try { return boat.roundMonument(bot, me, target) } catch { return null } })() : null
+      if (!m) return target
+      const k = 'm' + Math.round(m.x) + ',' + Math.round(m.z); if (roundSaid !== k) { roundSaid = k; log('move', `${label}: an ocean monument on the way - round it by ${Math.round(m.x)},${Math.round(m.z)}`) }
+      return m
+    }
+    const k = Math.round(q.x) + ',' + Math.round(q.z); if (roundSaid !== k) { roundSaid = k; log('move', `${label}: somebody else's place on the way - round it by ${k}`) }
+    return q
+  }
+  // (such a point may lie on the water: come to it and stay afloat, the next one is taken from there. Steered at the target instead, the boat ran back onto
+  //  their shore and the walk went round and round; audit)
+  const crossTo = async aim => { const r = await boat.cross(bot, aim, { range: aim === target ? range : 3, through: aim !== target, look: look && aim === target, shouldStop }); if (r.why !== 'afloat' && r.why !== 'stopped') noteBoat(r); return r }
   let surfaceTries = 0
+  let round = null; const tops = new Map() // (the way round a mountain in hand, and the heights seen for it: lay.js)
   let lastLog = 0
   let boatFails = 0
   let boatFailAt = null // (where the boat last failed: the count is that shore's - see the leg below)
-  if (shoreFail && world.dist2(bot.entity.position, shoreFail.at) <= 16) { boatFails = shoreFail.n; boatFailAt = shoreFail.at } else shoreFail = null
+  const shores = [] // (the other shores walked to for a launch: two at most a walk)
+  // (the memory is the SPOT's, a few blocks: slept five from it, the next walk took its three failures over and set no boat at all, where nine along one launched at the first try, 2026-12-24 16:34)
+  if (shoreFail && world.dist2(bot.entity.position, shoreFail.at) <= 4) { boatFails = shoreFail.n; boatFailAt = shoreFail.at } else shoreFail = null
   const noteBoat = r => { const f = boatScore(r, boatFails); if (f > boatFails) boatFailAt = bot.entity.position.clone(); boatFails = f; shoreFail = boatFails > 0 && boatFailAt ? { at: boatFailAt, n: boatFails } : null }
   let buriedSaid = false
   while (Date.now() - t0 < maxMs) {
@@ -2085,11 +2419,11 @@ async function travel (bot, target, opts = {}) {
     if (shouldStop && shouldStop()) return { ok: false, why: 'stopped' }
     // afloat in a boat (a crossing broken off, or a restart put us back in it): carry on by boat - or, when the
     // boat keeps failing out here, get out and swim
+    if (look && !boat.inBoat(bot) && boat.rimReached(bot, bot.entity.position, target, 24)) { log('move', `${label}: ${fmt(target)} lies by an ocean monument - seen from here, ${Math.round(world.dist2(bot.entity.position, target))}b off`); return { ok: true, why: 'monument' } }
     if (boat.inBoat(bot)) {
       if (boatFails >= 3) { log('move', `${label}: the boat keeps failing here - getting out to swim`); await boat.leave(bot); continue }
-      const r = await boat.cross(bot, target, { range, shouldStop })
+      const r = await crossTo(headFor(bot.entity.position))
       if (r.why === 'stopped') return { ok: false, why: 'stopped' }
-      noteBoat(r)
       continue
     }
     const me = bot.entity.position
@@ -2099,18 +2433,10 @@ async function travel (bot, target, opts = {}) {
     //  its tries again - never while swimming: in the water is where the launches failed; audit R1, F83-1)
     if (boatFails > 0 && boatFailAt && bot.entity.onGround && !bot.entity.isInWater && world.dist2(me, boatFailAt) > 16 && boat.boatItem(bot)) { log('move', `${label}: a new shore ${Math.round(world.dist2(me, boatFailAt))}b from where the boat failed - its tries again`); boatFails = 0; boatFailAt = null; shoreFail = null }
     const dxz = world.dist2(me, target)
-    // in our own mine: walk out the way we came (tunnel and stairs) rather than pillar up through rock -
-    // without a pickaxe that is 7.5s a block
-    const mine = require('./memory').get().mine
-    // (IN it - on the mine's own path: 90 of the cursor counted an ore dug 50 across and 40 below as "in the mine", and the walk
-    //  to the entrance tunnelled across and pillared the entrance column 40 high where the climb straight up was shorter,
-    //  2026-09-28)
-    if (surfaceTries === 0 && isUnderground(bot) && mine && mine.entrance && mine.cursor && require('./mining').inOwnMine(bot) && world.dist3(me, mine.entrance) > 4 && !(target.y < me.y - 4)) {
+    // (in our own mine: by its stairs - outByStairs)
+    if (surfaceTries === 0 && !(target.y < me.y - 4) && byStairs(bot)) {
       surfaceTries++
-      // (the time the way out takes: a flight from y16 is 110+ stair cells - 120s fell short and the bot dug up through the
-      //  rock instead; audit 2026-10-02)
-      const out = await goTo(bot, new goals.GoalBlock(mine.entrance.x, mine.entrance.y, mine.entrance.z), { timeoutMs: Math.max(120000, Math.min(480000, world.dist3(me, mine.entrance) * 2500)), stuckMs: 15000, label: 'out of the mine', shouldStop })
-      if (out.ok) continue
+      if (await outByStairs(bot, { shouldStop })) continue
     }
     if (dxz <= Math.max(range, 24)) {
       if (target.y - me.y > 4 && isUnderground(bot) && surfaceTries < 3) { surfaceTries++; await surface(bot, { shouldStop }); continue }
@@ -2119,26 +2445,41 @@ async function travel (bot, target, opts = {}) {
     }
     if (Date.now() - lastLog > 30000) { lastLog = Date.now(); log('move', `${label}: ${Math.round(dxz)}b to ${fmt(target)} from ${fmt(me)}`) }
     // long walks happen on the surface, never as a tunnel through rock
-    if (dxz > 48 && surfaceTries < 3 && isUnderground(bot) && !(target.y < me.y - 4)) { surfaceTries++; await surface(bot, { shouldStop }); continue }
-    let step = Math.min(40, dxz)
+    if (dxz > 48 && surfaceTries < 3 && isUnderground(bot) && !(target.y < me.y - 4) && (legFails > 2 || !underLedge(bot))) { surfaceTries++; await surface(bot, { shouldStop }); continue }
+    // (round somebody else's place on the line: that point is what this leg heads for)
+    let aim = headFor(me); let daim = world.dist2(me, aim)
+    // (THE LAY OF THE LAND: round a mountain on the line, not over it - lay.js. The way is kept till it is walked: chosen anew every leg, a leg west and a leg east; and
+    //  let go where a leg of it fails - the bent headings below are for that. Afloat the boat has its own way)
+    if (daim > 64 && !boat.swimming(bot) && legFails === 0) {
+      // (where the body stands, its own height: under an overhang the column's top is the cliff's, and the way began up there; audit)
+      const top = (x, z) => { if (Math.abs(x - me.x) < 1 && Math.abs(z - me.z) < 1) return { y: Math.floor(me.y) - 1, water: false }; const k = x + ',' + z; let t = tops.get(k); if (t === undefined) { t = landTop(bot, x, z, Math.floor(me.y)); if (t) tops.set(k, t) } return t }
+      if (!round || !round.way.length || world.dist2(round.aim, aim) > 8) {
+        if (tops.size > 6000) tops.clear()
+        round = null; const theirs = (() => { try { return require('./foreign').boxes().filter(b => !(b.y1 > me.y + 24 || b.y2 < me.y - 24)) } catch { return [] } })()
+        const way = await landLay.wayOver(me, aim, { top, bad: (x, z) => theirs.some(b => x >= b.x1 - 1 && x <= b.x2 + 1 && z >= b.z1 - 1 && z <= b.z2 + 1), tick: () => new Promise(resolve => setImmediate(resolve)), sail: boatFails < 3 })
+        if (way) { round = { way, aim: { x: aim.x, z: aim.z } }; const e = way[way.length - 1]; log('move', `${label}: the straight line climbs (~${way.straight} against ~${way.cost}) - the way round by ${way.filter((_, i) => i % 5 === 4).slice(0, 4).map(q => q.x + ',' + q.z).join(' ')} to ${e.x},${e.z} (${way.looked} looks)`) }
+      }
+      const q = round && landLay.legOn(me, round.way, top)
+      if (q) { aim = { x: q.x, y: aim.y, z: q.z }; daim = world.dist2(me, aim) } else round = null
+    } else if (legFails) round = null
+    let step = Math.min(40, daim)
     // open water on the line ahead: at its edge, cross by boat; before it, walk only as far as the shore (a leg aimed into
     // the sea swam out to its end). No boat that works: a short stretch is swum, a long one is not started.
     // the leg's own heading (a failed leg bends it): the water on THAT line is what this leg would swim - judged every
     // leg, not only on a straight one (a bent 40-block leg aimed out over the sea, swam, and the "no boat" guard never ran
     // because by then the bot was swimming; audit R2, 2026-09-27)
-    const ang = Math.atan2(target.z - me.z, target.x - me.x) + (legFails === 0 ? 0 : (legFails % 2 ? 1 : -1) * 0.6 * Math.ceil(legFails / 2))
+    const ang = Math.atan2(aim.z - me.z, aim.x - me.x) + (legFails === 0 ? 0 : (legFails % 2 ? 1 : -1) * 0.6 * Math.ceil(legFails / 2))
     let strandedSwim = false
     {
-      const along = { x: me.x + Math.cos(ang) * dxz, y: me.y, z: me.z + Math.sin(ang) * dxz }
+      const along = { x: me.x + Math.cos(ang) * daim, y: me.y, z: me.z + Math.sin(ang) * daim }
       const kinds = boat.scanLine(bot, me, along)
       const plan = boat.decideLeg(kinds, { swimming: boat.swimming(bot), step })
       // (while a boat is being made - a walk to the trees inside ensureBoat - only the launch waits: the swim refusal and
       //  the walk to the shore still hold; audit #4)
       if (plan.mode === 'boat' && boatFails < 3 && !boat.busy()) {
         log('move', `${label}: open water ahead (${plan.run}b+ from ${plan.waterAt}b out) - crossing by boat`)
-        const r = await boat.cross(bot, target, { range, shouldStop })
+        const r = await crossTo(aim)
         if (r.why === 'stopped') return { ok: false, why: 'stopped' }
-        noteBoat(r)
         continue
       }
       // no boat (or none that launches) and more water on this heading than a swim: never start swimming it from land -
@@ -2157,8 +2498,20 @@ async function travel (bot, target, opts = {}) {
       if (!stranded && plan.mode === 'boat' && boatFails >= 3 && plan.run > SWIM_MAX && !boat.swimming(bot)) {
         noteStranded(bot)
         const noBoat = !boat.boatItem(bot) // (boat.js's one rule: a bamboo raft is a boat too - audit #7)
+        // (A BOAT THAT WILL NOT LAUNCH HERE goes to another shore, as a player carries it along the bank: the failures are this shore's, kept from one walk to the next, and each new
+        //  walk home was refused in the same step - nothing but some other errand would have moved the body, 2026-12-24 15:13; audit)
+        if (!noBoat && shores.length < 2) {
+          const s = await boat.otherShore(bot, boatFailAt || me, target, shores)
+          if (s) {
+            shores.push(s); log('move', `${label}: the boat keeps failing to launch here - to another shore at ${fmt(s)}, ${Math.round(world.dist2(me, s))}b along`)
+            const r = await goTo(bot, new goals.GoalBlock(s.x, s.y, s.z), { timeoutMs: 60000, stuckMs: 8000, dig: true, place: false, label: 'to another shore', shouldStop }) // (dig: out of the night's hole)
+            if (!r.ok && !isVerdict(r)) return r
+            continue
+          }
+        }
         log('move', `${label}: ${plan.run}b+ of open water on this heading and ${noBoat ? 'no boat' : 'the boat keeps failing to launch here'} - not swimming it`)
         if (noBoat) require('./memory').set('wantBoat', true)
+        shoreFail = null // (the other shores are asked too: kept, the next walk would be refused in the same step, and the one after it)
         return { ok: false, why: noBoat ? 'no boat for open water' : 'boat launches failing' }
       }
       if (plan.toShore) step = plan.legLen // (walk only as far as the shore either way)
@@ -2177,7 +2530,7 @@ async function travel (bot, target, opts = {}) {
     // (never inside the build or a remembered trap: legPoint)
     { let box = null; try { const j = require('./build').getJob(); box = j && j.box } catch {}
       const traps = (require('./memory').get().trapCells || []).filter(t => t.day != null && trapLive(bot, t))
-      const lp = legPoint(me, lx, lz, target, box, traps)
+      const lp = legPoint(me, lx, lz, aim, box, traps)
       if (lp.moved) { if (legSaid !== lp.moved + lp.x + lp.z) { legSaid = lp.moved + lp.x + lp.z; log('move', `${label}: the leg goes ${lp.moved} - to ${lp.x},${lp.z}`) } lx = lp.x; lz = lp.z } }
     // aim at the SURFACE of the leg point when we can see it: an x/z-only goal lets the planner route
     // through caves and come up under the destination
@@ -2206,7 +2559,9 @@ async function travel (bot, target, opts = {}) {
       log('move', `${label}: the way on ends at a drop - bending the heading`)
       continue
     }
-    if (moved > 8) { legFails = 0; continue } // partial progress is progress
+    // (partial progress is progress - TO NEW GROUND: to and fro between two dead ends 15 apart each failed leg had "moved", the count never rose and the heading
+    //  never bent, 2026-12-23 13:14)
+    { const h = bot.entity.position; const been = ends.some(e => world.dist2(e, h) < 8); ends.push({ x: h.x, z: h.z }); if (moved > 8 && !been) { legFails = 0; continue } }
     // (a leg failed from inside a build's footprint below its floor - the hollow, a pit: the planner never plans the tower
     //  out, and leg after leg from cells a step apart never trips the same-cell climb; circled three minutes under the
     //  castle, 2026-09-29. The climb straight out, then the legs go on; audit)
@@ -2226,4 +2581,4 @@ function refuseNode (n, ms = 120000) {
   if (refusedNodes.size > 200) { const now = Date.now(); for (const [kk, t] of refusedNodes) if (t < now) refusedNodes.delete(kk) }
   refusedNodes.set(k, Date.now() + ms)
 }
-module.exports = { underFloorAt, escOpenedCells, refuseNode, closedDoorAt, buried, legPoint, escapeUp, escapeUrgent, isVerdict, stuckPlace, underBuild, underZone, inForeign, crossDoor, goals, bindReflex, bindBot, setZone, setZones, inZone, zones, utilitySpotOK, insideHut, setProtector, isProtected, surface, isUnderground, surfaceYHere, movementsFor, goTo, goNear, travel, stopMoving, runGoal, sleep, fmt, waitReflex }
+module.exports = { dropFrom, takeDrop, roundTheirs, underFloorAt, escOpenedCells, refuseNode, closedDoorAt, buried, legPoint, wayRound, escapeUp, escapeUrgent, isVerdict, stuckPlace, underBuild, underZone, inForeign, crossDoor, goals, bindReflex, bindBot, setZone, setZones, inZone, zones, utilitySpotOK, insideHut, setProtector, isProtected, surface, isUnderground, surfaceYHere, movementsFor, goTo, goNear, travel, stopMoving, runGoal, sleep, fmt, waitReflex }

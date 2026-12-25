@@ -8,7 +8,7 @@ const mem = require(LIB + 'memory.js'); const M = { home: { x: -1234, y: 119, z:
 mem.get = () => M; mem.set = (k, v) => { M[k] = v }; mem.update = f => f(M)
 const { Vec3 } = require(require.resolve('vec3', { paths: [bot2] }))
 const said = []
-const bot = { username: '_St3ve_', players: { _St3ve_: {}, [OP]: {}, Stranger: {} }, entity: { position: new Vec3(-1238, 119, -5685) }, chat: m => said.push(m), on () {} }
+const bot = { username: '_Tester_', players: { _Tester_: {}, [OP]: {}, Stranger: {} }, entity: { position: new Vec3(-1238, 119, -5685) }, chat: m => said.push(m), on () {} }
 const director = { info: () => null, isPaused: () => false, TASKS: {} }
 const { make } = require(LIB + 'commands.js')
 const cmds = make(bot, director)
@@ -17,7 +17,7 @@ const t = async (msg, want) => { const out = await cmds.handle('say ' + msg, { s
 ;(async () => {
   for (const m of ['stuff is at -1,234 -5678', 'base is at -1234, -5678', 'x -1234 z -5678', '-1234/119/-5678', '-1234 ~ -5678', 'about 1234 west 5678 north', '-1234 119 -5678']) await t(m, true)
   for (const m of ['i have 12 stone and 3 logs', '63 of 13888 placed', 'need 400 logs']) await t(m, false)
-  bot.players = { _St3ve_: {}, [OP]: {} }
+  bot.players = { _Tester_: {}, [OP]: {} }
   await t('base is at -1234, -5678', false)
   console.log(ok ? 'ALL PASS' : 'SOME FAILED'); process.exit(0)
 })()

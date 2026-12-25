@@ -77,7 +77,7 @@ let syncIds = []             // ring of { t, id } - a REAL server teleport carri
 // send next? Dumped as ONE line when pinned, at most once per 60s.
 let trace = []
 let lastTraceDumpAt = 0
-function traceAdd (e) { trace.push(e); if (trace.length > 80) trace.shift() }
+function traceAdd (e) { trace.push(e); if (trace.length > 120) trace.shift() }
 let lastPinNoteAt = 0
 let lastCorrectionNoteAt = 0
 let noteFn = null            // index.js injects note() so transitions land in the main log
@@ -124,6 +124,9 @@ function install (bot) {
       //  is its "invalid_player_movement" kick - seen on a 26.3 server with a bare client, 2026-11-14. The re-arm is for the
       //  library's switch alone)
       if (name === 'teleport_confirm' && rearming) { traceAdd({ t: Date.now(), d: '>', n: 'ack-kept', id: params && params.teleportId }); return }
+      // (the digs and the hand too: a pin at a block dug on this side only had nothing of the dig in it, 2026-12-23)
+      if (name === 'block_dig' && params && params.location) traceAdd({ t: Date.now(), d: '>', n: 'dig' + params.status, x: params.location.x, y: params.location.y, z: params.location.z })
+      if (name === 'held_item_slot' && params) traceAdd({ t: Date.now(), d: '>', n: 'hand', id: params.slotId })
       if (name === 'teleport_confirm' && params) traceAdd({ t: Date.now(), d: '>', n: 'ack', id: params.teleportId })
       if ((name === 'position' || name === 'position_look') && params) {
         traceAdd({ t: Date.now(), d: '>', n: name === 'position' ? 'pos' : 'posl', x: params.x, y: params.y, z: params.z, g: params.flags && typeof params.flags === 'object' ? params.flags.onGround : params.onGround })
@@ -154,6 +157,7 @@ function install (bot) {
   bot.on('dismount', (v) => record('dismount', v ? (v.name || v.type || 'entity') + '#' + v.id : 'unknown'))
   // PREPENDED so it runs before mineflayer's own handler moves bot.entity - `from` is where the
   // client had the body, `to` is where the server puts it.
+  bot._client.on('acknowledge_player_digging', () => traceAdd({ t: Date.now(), d: '<', n: 'digack' }))
   bot._client.prependListener('position', (p) => {
     const now = Date.now()
     lastPositionAt = now
@@ -195,7 +199,8 @@ function install (bot) {
           }
           around = ' around (client, dx,dy,dz): ' + Object.entries(seen).map(([k, v]) => k + '@' + v.join(' ')).join(' | ')
         } catch {}
-        note('PINNED by the server: ' + recent + ' position syncs in 2s (ids ' + idsTxt + '), last one moved me ' + d.toFixed(3) + 'b to ' + f(to) + ' (client had ' + f(e) + ') flags=' + JSON.stringify(rel) + ' yaw=' + (typeof p.yaw === 'number' ? p.yaw.toFixed(1) : '?') + ' pitch=' + (typeof p.pitch === 'number' ? p.pitch.toFixed(1) : '?') + ' - the server refuses every move from here' + around)
+        const pose = bot.entity.metadata && bot.entity.metadata[6]
+        note('PINNED by the server (pose ' + (pose == null ? '?' : typeof pose === 'object' ? JSON.stringify(pose) : pose) + '): ' + recent + ' position syncs in 2s (ids ' + idsTxt + '), last one moved me ' + d.toFixed(3) + 'b to ' + f(to) + ' (client had ' + f(e) + ') flags=' + JSON.stringify(rel) + ' yaw=' + (typeof p.yaw === 'number' ? p.yaw.toFixed(1) : '?') + ' pitch=' + (typeof p.pitch === 'number' ? p.pitch.toFixed(1) : '?') + ' - the server refuses every move from here' + around)
       }
       while (corrections.length && now - corrections[0].t > 10000) corrections.shift()
       if (d < 0.5) return
